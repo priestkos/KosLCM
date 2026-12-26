@@ -860,6 +860,8 @@ def test_answer_ready_centers_message_content_on_exact_chunk_span(
     expected_offset = (match_start + match_end) // 2 - 1_200
     assert hit["store_id"] == store_id
     assert hit["content_offset"] == expected_offset
+    assert hit["citation"]["content_offset"] == expected_offset
+    assert hit["expand_hint"] == f"lcm_expand(store_id={store_id}, content_offset={expected_offset})"
     assert len(hit["content"]) == 2_400
     assert match in hit["content"]
     assert hit["content_chars"] == len(content)
@@ -1575,6 +1577,26 @@ def test_invalid_recall_id_cannot_break_prefetch_or_claim_a_slot(bad_id):
     assert rejected == 1
 
 
+def test_strict_recall_backfills_malformed_stale_and_forged_hits(recall_engine, monkeypatch):
+    recall_engine._config.embeddings_enabled = False
+    text = "kanban dashboard sprint raw source"
+    ids = [recall_engine._store.append(session, {"role": "user", "content": text})
+           for session in ("other", "wanted", "wanted", "wanted")]
+    hits = [
+        _message_entry(row_id, session_id="wanted", snippet="untrusted preview")["hit"]
+        for row_id in ([], "broken", 999999, *ids)
+    ]
+    hits[-3]["chunk_span"] = {"char_start": "broken", "char_end": -1}
+    hits[-2]["chunk_span"] = {"char_start": 0, "char_end": len(text)}
+    monkeypatch.setattr(lcm_tools, "_lcm_recall_fts_arm", lambda *a, **kw: (hits, None))
+    payload = _recall(recall_engine, monkeypatch, include="verbatim", detail="answer_ready", limit=1)
+    assert [hit["store_id"] for hit in payload["hits"]] == [ids[-1]]
+    hit = payload["hits"][0]
+    assert hit["session_id"] == "wanted"
+    assert hit["snippet"] == hit["content"] == text
+    assert hit["citation"] == {"tool": "lcm_expand", "store_id": ids[-1], "content_offset": 0}
+
+
 def test_strict_recall_rejects_cross_session_row_before_admission(recall_engine):
     ids = [recall_engine._store.append(s, {"role": "user", "content": "same words"})
            for s in ("different", "wanted")]
@@ -1595,7 +1617,7 @@ def test_reference_strict_backfills_past_every_uncitable_candidate_shape():
     All three are skipped and the selection continues down the ranking, so the
     delivered count still reaches ``limit``.
     """
-    span = {"char_start": 0, "char_end": 40}
+    span = {"char_start": 0, "char_end": len(_stub_row_text(1))}
     ordered = [
         _summary_entry(901),
         _message_entry(1, chunk_span=span),

@@ -3924,6 +3924,16 @@ class _LcmRecallStrictSelector:
         # A stale candidate must not attribute a different session's text to this hit.
         if "session_id" in row and row["session_id"] != hit.get("session_id"):
             return False
+        if "chunk_span" in hit:
+            span = hit["chunk_span"]
+            if not isinstance(span, dict):
+                return False
+            start, end = span.get("char_start"), span.get("char_end")
+            if (type(start) is not int or type(end) is not int
+                    or not 0 <= start < end <= len(row["content"])
+                    or hit.get("content_offset") != start
+                    or hit.get("snippet") != row["content"][start:min(end, start + _LCM_RECALL_SNIPPET_CHARS)]):
+                return False
         if hydratable:
             # Hydration cuts the delivered window out of this very row.
             return True
@@ -4838,6 +4848,22 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         coverage["chunk"] = "none"
                         degraded_reasons.append(f"chunk arm failed: {exc}")
 
+    # Validate before fusion: even an unusable ID would otherwise become a
+    # dictionary key, or alias another candidate (True and 1 compare equal).
+    malformed_hits = 0
+    if reference_strict:
+        for name, candidates in arm_hits.items():
+            valid = []
+            for candidate in candidates:
+                if candidate.get("kind") == "message_excerpt":
+                    if (not _valid_recall_store_id(candidate.get("store_id"))
+                            or not isinstance(candidate.get("session_id"), str)):
+                        malformed_hits += 1
+                        continue
+                    candidate = {**candidate, "store_id": int(candidate["store_id"])}
+                valid.append(candidate)
+            arm_hits[name] = valid
+
     # -- RRF fusion over the arms that produced hits (order fixes base-hit win) --
     # Per-arm weights down-weight the weak FTS arm so the 3-arm hybrid is never
     # dragged below its best arm (measured −21 R@5 on LongMemEval for naive
@@ -5111,6 +5137,12 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 unreferenced_omitted += 1
                 continue
             item["content_offset"], item["content_returned_chars"] = span
+            if hydrated is not None:
+                item["snippet"] = hydrated["content"][:_LCM_RECALL_SNIPPET_CHARS]
+            item["expand_hint"] = _lcm_recall_excerpt_expand_hint(item)
+            item["citation"] = {
+                "tool": "lcm_expand", "store_id": item["store_id"], "content_offset": span[0],
+            }
         item_chars = len(json.dumps(item, ensure_ascii=False))
         if hits_out and response_chars + item_chars > _LCM_RECALL_RESPONSE_CHAR_CAP:
             response_cap_truncated = True
@@ -5180,7 +5212,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             expansion["reference_strict"] = True
             expansion["diversity_dropped_count"] = strict_selector.diversity_dropped
             expansion["unreferenced_dropped_count"] = (
-                strict_selector.unreferenced_dropped
+                strict_selector.unreferenced_dropped + malformed_hits
             )
             expansion["unreferenced_omitted_count"] = unreferenced_omitted
             expansion["summary_leads"] = summary_leads
