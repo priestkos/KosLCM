@@ -580,6 +580,10 @@ def test_plugin_entrypoint_registers_bundled_skill_and_active_lcm_recall_policy(
     assert path.is_file()
     assert "recall" in description.lower()
     assert len(hooks["pre_llm_call"]) == 1
+    assert len(hooks.get("post_llm_call", [])) == 1
+    import yaml
+    manifest = yaml.safe_load((skill_md.parents[2] / "plugin.yaml").read_text(encoding="utf-8"))
+    assert set(manifest["provides_hooks"]) == set(hooks)
 
     policy_hook = hooks["pre_llm_call"][0]
     assert policy_hook(session_id="not-bound") is None
@@ -592,6 +596,13 @@ def test_plugin_entrypoint_registers_bundled_skill_and_active_lcm_recall_policy(
     assert "Hermes-LCM Recall Policy" in first["context"]
     assert "lcm_recall" in first["context"]
     assert "lcm_expand_query" in first["context"]
+    history = [{"role": "user", "content": "post-hook persistence probe"}]
+    hooks["post_llm_call"][0](session_id="active-session", context_compressor=ctx.engine,
+                              conversation_history=history)
+    assert ctx.engine._store._conn.execute(
+        "SELECT count(*) FROM messages WHERE session_id=? AND content=?",
+        ("active-session", history[0]["content"]),
+    ).fetchone()[0] == 1
     ctx.engine.shutdown()
 
 
