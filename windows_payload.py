@@ -15,14 +15,12 @@ class _Attributes(c.Structure):
 
 
 @contextmanager
-def _private_attributes():
+def _user_sid():
     # Protect the DACL at creation, including when a configured folder already
     # exists with broad permissions. Never change the ACL of a shared parent.
     api = c.windll.advapi32
     kernel = c.windll.kernel32
     token = w.HANDLE()
-    sid = w.LPWSTR()
-    descriptor = w.LPVOID()
     if not api.OpenProcessToken(w.HANDLE(-1), 0x0008, c.byref(token)):  # TOKEN_QUERY
         raise c.WinError()
     try:
@@ -31,8 +29,39 @@ def _private_attributes():
         user = c.create_string_buffer(size.value)
         if not api.GetTokenInformation(token, 1, user, size, c.byref(size)):
             raise c.WinError()
-        if not api.ConvertSidToStringSidW(w.LPVOID.from_buffer(user), c.byref(sid)):
+        yield w.LPVOID.from_buffer(user)
+    finally:
+        kernel.CloseHandle(token)
+
+
+def owned_by_user(fd: int) -> bool:
+    api = c.windll.advapi32
+    owner = w.LPVOID()
+    descriptor = w.LPVOID()
+    # Query the file handle that supplied the bytes, never reopen the name.
+    error = api.GetSecurityInfo(
+        w.HANDLE(msvcrt.get_osfhandle(fd)), 1, 1, c.byref(owner), None, None, None,
+        c.byref(descriptor),
+    )
+    if error:
+        raise c.WinError(error)
+    try:
+        with _user_sid() as user:
+            return bool(owner and api.EqualSid(user, owner))
+    finally:
+        c.windll.kernel32.LocalFree(descriptor)
+
+
+@contextmanager
+def _private_attributes():
+    api = c.windll.advapi32
+    kernel = c.windll.kernel32
+    sid = w.LPWSTR()
+    descriptor = w.LPVOID()
+    with _user_sid() as user:
+        if not api.ConvertSidToStringSidW(user, c.byref(sid)):
             raise c.WinError()
+    try:
         acl = f"D:P(A;OICI;FA;;;{sid.value})"
         if not api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             acl, 1, c.byref(descriptor), None
@@ -42,7 +71,6 @@ def _private_attributes():
     finally:
         kernel.LocalFree(descriptor)
         kernel.LocalFree(sid)
-        kernel.CloseHandle(token)
 
 
 def create_directory(path: Path) -> None:
@@ -56,7 +84,7 @@ def create_directory(path: Path) -> None:
 
 def create_file(path: Path, flags: int) -> int:
     kernel = c.windll.kernel32
-    create = kernel.CreateFileW
+    create = kernel["CreateFileW"]
     create.restype = w.HANDLE
     with _private_attributes() as attrs:
         # GENERIC_READ | GENERIC_WRITE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL

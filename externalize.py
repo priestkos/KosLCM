@@ -759,6 +759,8 @@ def _open_legacy_externalized_payload_fallback(
         payload_flags |= getattr(os, "O_BINARY", 0)
         payload_fd = os.open(path, payload_flags)
         opened_payload = os.fstat(payload_fd)
+        if os.name == "nt" and not windows_payload.owned_by_user(payload_fd):
+            return None
         current_dir, current_payload = _legacy_payload_path_snapshot(
             path,
             storage_dir=storage_dir,

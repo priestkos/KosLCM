@@ -116,6 +116,33 @@ def _write_payload_with_duplicate_nested_marker_field(
     return raw
 
 
+def _link_payload(path, outside, monkeypatch):
+    try:
+        path.symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Unprivileged Windows cannot create a file symlink. Exercise the
+        # reparse-attribute guard on a readable, otherwise valid regular file.
+        path.write_bytes(outside.read_bytes())
+        original = os.lstat
+
+        class ReparseStat:
+            st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+            def __init__(self, value):
+                self.value = value
+
+            def __getattr__(self, key):
+                return getattr(self.value, key)
+
+        def marked(candidate, *args, **kwargs):
+            value = original(candidate, *args, **kwargs)
+            return ReparseStat(value) if Path(candidate) == path else value
+
+        monkeypatch.setattr(os, "lstat", marked)
+
+
 def _swap_payload_for_symlink_on_open(
     monkeypatch: pytest.MonkeyPatch,
     payload_path: Path,
@@ -126,10 +153,10 @@ def _swap_payload_for_symlink_on_open(
 
     def swapping_open(path, flags, mode=0o777, *, dir_fd=None):
         nonlocal swapped
-        if not swapped and dir_fd is not None and Path(path).name == payload_path.name:
+        if not swapped and (dir_fd is not None or Path(path) == payload_path) and Path(path).name == payload_path.name:
             swapped = True
             payload_path.unlink()
-            payload_path.symlink_to(outside_path)
+            _link_payload(payload_path, outside_path, monkeypatch)
         if dir_fd is None:
             return real_open(path, flags, mode)
         return real_open(path, flags, mode, dir_fd=dir_fd)
@@ -147,7 +174,7 @@ def _replace_payload_with_regular_file_on_open(
 
     def replacing_open(path, flags, mode=0o777, *, dir_fd=None):
         nonlocal swapped
-        if not swapped and dir_fd is not None and Path(path).name == payload_path.name:
+        if not swapped and (dir_fd is not None or Path(path) == payload_path) and Path(path).name == payload_path.name:
             swapped = True
             replacement_path.replace(payload_path)
         if dir_fd is None:
@@ -158,6 +185,10 @@ def _replace_payload_with_regular_file_on_open(
 
 
 def _report_payload_as_foreign_owned(monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.name == "nt":
+        import ctypes
+        monkeypatch.setattr(ctypes.windll.advapi32, "EqualSid", lambda user, owner: False)
+        return
     real_fstat = os.fstat
 
     def foreign_owned_fstat(fd):
@@ -267,12 +298,12 @@ def test_legacy_readers_accept_service_owned_payload_in_differently_owned_store(
     ) == 1
 
 
-def test_marker_reader_rejects_symlink(payload_store, tmp_path):
+def test_marker_reader_rejects_symlink(payload_store, tmp_path, monkeypatch):
     storage_dir, config = payload_store
     outside_path = tmp_path / "outside-marker.json"
     _write_payload(outside_path)
     payload_path = storage_dir / "marker.json"
-    payload_path.symlink_to(outside_path)
+    _link_payload(payload_path, outside_path, monkeypatch)
 
     assert externalized_tool_result_has_persisted_output_marker(
         payload_path.name,
@@ -1156,7 +1187,7 @@ def test_legacy_reader_capability_fallback_rejects_symlink(payload_store, tmp_pa
     outside_path = tmp_path / "outside-marker.json"
     _write_payload(outside_path)
     payload_path = storage_dir / "marker.json"
-    payload_path.symlink_to(outside_path)
+    _link_payload(payload_path, outside_path, monkeypatch)
     _force_descriptor_relative_stat_failure(monkeypatch)
 
     assert externalized_tool_result_has_persisted_output_marker(
@@ -1189,7 +1220,7 @@ def test_legacy_reader_capability_fallback_rejects_payload_swap(
         if not swapped and dir_fd is None and Path(path) == payload_path:
             swapped = True
             payload_path.unlink()
-            payload_path.symlink_to(outside_path)
+            _link_payload(payload_path, outside_path, monkeypatch)
         if dir_fd is None:
             return real_open(path, flags, mode)
         return real_open(path, flags, mode, dir_fd=dir_fd)
@@ -1214,7 +1245,17 @@ def test_legacy_reader_does_not_fallback_for_unrelated_io_error(payload_store, m
             raise PermissionError(errno.EACCES, "permission denied")
         return real_stat(path, *args, **kwargs)
 
-    monkeypatch.setattr(externalize_module.os, "stat", denied_dir_fd_stat)
+    if os.name == "nt":
+        original = os.lstat
+
+        def deny_payload(path, *args, **kwargs):
+            if Path(path) == payload_path:
+                raise PermissionError(errno.EACCES, "permission denied")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", deny_payload)
+    else:
+        monkeypatch.setattr(externalize_module.os, "stat", denied_dir_fd_stat)
 
     assert externalized_tool_result_has_persisted_output_marker(
         payload_path.name,
@@ -1301,7 +1342,11 @@ def test_reassignment_post_read_store_directory_swap_does_not_escape(payload_sto
         nonlocal swapped
         assert path == payload_path
         storage_dir.rename(held_storage_dir)
-        storage_dir.symlink_to(outside_dir, target_is_directory=True)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(outside_dir), str(storage_dir))
+        else:
+            storage_dir.symlink_to(outside_dir, target_is_directory=True)
         swapped = True
         return real_replace(path, payload, *args, **kwargs)
 
@@ -1313,6 +1358,8 @@ def test_reassignment_post_read_store_directory_swap_does_not_escape(payload_sto
         config=config,
     )
 
+    if os.name == "nt" and swapped:
+        storage_dir.rmdir()
     assert swapped is True
     assert outside_path.read_bytes() == outside_bytes
     held_payload = json.loads((held_storage_dir / payload_path.name).read_text(encoding="utf-8"))
@@ -1360,12 +1407,12 @@ def test_reassignment_revalidates_payload_identity_immediately_before_replace(
     assert list(storage_dir.glob("*.tmp")) == []
 
 
-def test_reassignment_reader_rejects_symlink(payload_store, tmp_path):
+def test_reassignment_reader_rejects_symlink(payload_store, tmp_path, monkeypatch):
     storage_dir, config = payload_store
     outside_path = tmp_path / "outside-reassign.json"
     outside_payload = _write_payload(outside_path)
     payload_path = storage_dir / "reassign.json"
-    payload_path.symlink_to(outside_path)
+    _link_payload(payload_path, outside_path, monkeypatch)
 
     assert reassign_externalized_payloads(
         "old-session",
