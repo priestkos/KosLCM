@@ -1081,6 +1081,10 @@ vectors, no provider re-call) is planned but not yet built.
 
 ### Historical tool-output sidecars
 
+This offline script requires POSIX file locking and directory descriptors.
+Native Windows is unsupported, including dry runs and rollback. This restriction
+is specific to historical backfill, not periodic backups.
+
 `scripts/backfill_externalized_tool_outputs.py` pre-creates Hermes-native
 externalized-payload sidecars for large textual tool rows already in an LCM
 database. It opens SQLite read-only and never rewrites messages or summaries.

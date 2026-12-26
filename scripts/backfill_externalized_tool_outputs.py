@@ -13,7 +13,6 @@ import argparse
 import copy
 import ctypes
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -27,6 +26,9 @@ import types
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+
+if sys.platform != "win32":
+    import fcntl
 
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
@@ -1103,6 +1105,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if sys.platform == "win32":
+        raise SystemExit("Historical backfill requires POSIX flock and directory descriptors")
     args = _parse_args(argv if argv is not None else sys.argv[1:])
     config = LCMConfig.from_env()
     hermes_home = Path(args.hermes_home or os.environ.get("HERMES_HOME") or "~/.hermes").expanduser().resolve()

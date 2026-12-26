@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,19 @@ from hermes_lcm.store import MessageStore
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "backfill_externalized_tool_outputs.py"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows platform refusal")
+def test_backfill_refuses_windows_before_opening_storage():
+    with pytest.raises(SystemExit, match="requires POSIX"):
+        _import_script().main(["--apply"])
+
+
 def _load_script():
+    if sys.platform == "win32":
+        pytest.skip("Historical sidecar backfill requires POSIX flock and directory descriptors")
+    return _import_script()
+
+
+def _import_script():
     spec = importlib.util.spec_from_file_location("historical_externalization_backfill", SCRIPT_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
