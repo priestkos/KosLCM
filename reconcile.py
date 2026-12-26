@@ -496,6 +496,7 @@ class ReconcileMixin:
         allow_empty_prefix: bool,
         session_count: int,
         raw_session_count: int,
+        host_system_prefix: bool = False,
     ) -> int | None:
         sanitized_replay_tail = self._stored_tail_for_sanitized_active_replay(stored_tail)
         effective_session_count = len(sanitized_replay_tail)
@@ -771,7 +772,7 @@ class ReconcileMixin:
                 and matches_raw_tail
                 and not has_scaffold_evidence
                 and len(candidate_messages) >= raw_session_count
-                and raw_session_count > 1
+                and (raw_session_count > 1 or host_system_prefix)
             )
             has_preserved_objective_scaffold = any(
                 str(msg.get("role") or "") != "system"
@@ -939,7 +940,7 @@ class ReconcileMixin:
         # A host-only system prompt can precede an otherwise complete raw
         # transcript. Require the entire durable sequence, never a short tail,
         # and retain the normal persisted-marker and identity checks.
-        if (not cursor and len(messages) > session_count > 1
+        if (not cursor and len(messages) > session_count > 0
                 and len(stored_tail) == session_count
                 and messages[0].get("role") == "system"
                 and stored_tail[0][0] != "system"):
@@ -947,6 +948,7 @@ class ReconcileMixin:
                 messages[1:session_count + 1], stored_tail,
                 stored_tail_rows=stored_tail_rows, allow_empty_prefix=False,
                 session_count=session_count, raw_session_count=session_count,
+                host_system_prefix=True,
             )
             if matched == session_count:
                 cursor = matched + 1

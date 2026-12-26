@@ -17,6 +17,26 @@ def engine(tmp_path):
         instance.shutdown()
 
 
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_cold_single_turn_only_deduplicated_with_host_prompt(tmp_path, wrapped):
+    config = LCMConfig(database_path=str(tmp_path / "cold.db"))
+    saved = {"role": "user", "content": "run again"}
+    for cold in (False, True):
+        engine = LCMEngine(config=config)
+        try:
+            engine.on_session_start("cold", platform="cli", context_length=200000)
+            if not cold:
+                engine._ingest_messages([saved.copy()])
+                continue
+            prefix = [{"role": "system", "content": "host"}] if wrapped else []
+            engine._ingest_messages([*prefix, saved.copy(), {"role": "assistant", "content": "done"}])
+            rows = engine._store.get_session_messages("cold")
+            expected = ["run again"] if wrapped else ["run again", "run again"]
+            assert [r["content"] for r in rows] == [*expected, "done"]
+        finally:
+            engine.shutdown()
+
+
 class TestSingleUserPromptAnchor:
     @staticmethod
     def _tool_chain(count=8, content_size=160, call_prefix="call_anchor"):
