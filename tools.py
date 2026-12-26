@@ -4014,6 +4014,10 @@ class _LcmRecallStrictSelector:
                 return False
         elif entry.get("_lexical_query"):
             match = _recall_match_span(row["content"], entry["_lexical_query"], self._expired)
+            if match is None and hit.get("_fact_phrase") and not self.timed_out:
+                # Recheck the cue on the same session-verified snapshot we deliver.
+                phrase = hit["_fact_phrase"]
+                match = _recall_match_span(row["content"], f'"{phrase}"', self._expired)
             if self.timed_out or (match is None and entry["_fts_only"]):
                 return False
             entry["_match"] = match
@@ -4382,6 +4386,16 @@ def _lcm_recall_scan_bounds(engine: "LCMEngine") -> dict[str, Any]:
     }
 
 
+def _recall_fact_phrases(summary: str) -> list[str]:
+    """Bounded ranking cues only: never publish generated text as a citation."""
+    words = re.findall(r"\w+", summary.casefold())
+    phrases = dict.fromkeys(
+        " ".join(group) for group in zip(words, words[1:], words[2:])
+        if len(set(group)) == 3
+    )
+    return list(phrases)[:64]
+
+
 def _lcm_recall_summary_source_hits(
     engine: "LCMEngine",
     nodes: list[tuple[Any, float]],
@@ -4410,7 +4424,7 @@ def _lcm_recall_summary_source_hits(
     non-evidence leads.
 
     Within each bounded source slice prefer an exact query match. Keep node
-    rank and stable store order otherwise: a semantic result need not share
+    rank and prefer shared fact phrases before stable store order. A semantic result need not share
     any literal term with the query.
     """
     def require_remaining(stage: str) -> float:
@@ -4476,10 +4490,22 @@ def _lcm_recall_summary_source_hits(
         rows = read_store.get_batch(list(sources)) if sources else {}
         literal = query.strip().casefold()
 
-        def source_order(store_id: int) -> tuple[int, bool]:
+        cues: dict[int, list[str]] = {}
+        anchors: dict[int, str] = {}
+
+        def source_order(store_id: int) -> tuple[int, bool, int]:
             require_remaining("source ranking")
-            content = rows.get(store_id, {}).get("content") or ""
-            return sources[store_id][0], literal not in content.casefold()
+            rank, _ = sources[store_id]
+            if rank not in cues:
+                cues[rank] = _recall_fact_phrases(nodes[rank][0].summary or "")
+            content = (rows.get(store_id, {}).get("content") or "").casefold()
+            support = 0
+            for phrase in cues[rank]:
+                require_remaining("source ranking")
+                if phrase in content:
+                    anchors.setdefault(store_id, phrase)
+                    support += 1
+            return rank, literal not in content, -support
 
         for store_id in sorted(sources, key=source_order):
             require_remaining("message shaping")
@@ -4498,6 +4524,7 @@ def _lcm_recall_summary_source_hits(
                 "role": row.get("role"),
                 "timestamp": row.get("timestamp") or 0,
                 "source_node_id": sources[store_id][1],
+                "_fact_phrase": anchors.get(store_id),
                 # The excerpt is the row's own prefix, so offset 0 is the truth
                 # here rather than the fabricated default a consumer would guess.
                 "content_offset": 0,

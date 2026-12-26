@@ -1436,6 +1436,25 @@ def test_strict_fts_cites_complete_late_conjunction(recall_engine, monkeypatch, 
     assert content[start:start + len(result["content"])] == result["content"]
 
 
+@pytest.mark.parametrize("summary_prefix", ["", "archive " * 40], ids=["short", "late"])
+def test_summary_prefers_verbatim_fact_and_cites_late_source(recall_engine, monkeypatch, summary_prefix):
+    fact = "the launch vehicle uses a methane engine"
+    prefix = "unrelated archive padding " * 160
+    ids = [recall_engine._store.append("gold", {"role": "user", "content": content})
+           for content in ("What", "archive", prefix + fact)]
+    node = _add_summary(recall_engine, summary_prefix + fact.capitalize() + ".", session_id="gold",
+                        created_at=10.0, source_ids=ids)
+    _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])
+    payload = _recall(recall_engine, monkeypatch, query="What powers rockets", include="summaries",
+                      detail="answer_ready", limit=1)
+    hit = payload["hits"][0]
+    assert hit["store_id"] == ids[-1]
+    assert hit["source_node_id"] == node
+    assert hit["snippet"] == fact
+    assert hit["citation"]["content_offset"] == len(prefix)
+    assert fact in hit["content"]
+
+
 def test_recall_store_failure_is_not_an_empty_success(recall_engine, monkeypatch):
     recall_engine._config.embeddings_enabled = False
 
