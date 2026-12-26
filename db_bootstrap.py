@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -95,6 +96,24 @@ def _is_sqlite_lock_error(exc: BaseException) -> bool:
     return False
 
 
+def _default_sqlite_mmap_size() -> int:
+    """Return the SQLite mmap_size in bytes.
+
+    Memory-mapped I/O on Windows WAL databases under concurrent multi-process
+    writes is a known vector for FTS5/B-tree index corruption, so default to 0
+    on Windows unless ``LCM_SQLITE_MMAP_SIZE`` overrides it. POSIX keeps 256 MiB.
+    """
+    override = os.environ.get("LCM_SQLITE_MMAP_SIZE")
+    if override is not None and override.strip():
+        try:
+            return max(0, int(override.strip()))
+        except ValueError:
+            pass
+    if sys.platform == "win32":
+        return 0
+    return 268435456
+
+
 def configure_connection(conn: sqlite3.Connection) -> None:
     """Configure SQLite connection for WAL durability and hygiene.
 
@@ -132,7 +151,7 @@ def configure_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA synchronous=FULL")
     conn.execute("PRAGMA wal_autocheckpoint=500")
     conn.execute("PRAGMA journal_size_limit=67108864")
-    conn.execute("PRAGMA mmap_size=268435456")
+    conn.execute(f"PRAGMA mmap_size={_default_sqlite_mmap_size()}")
 
 
 def _execute_wal_conversion_with_lock_retry(
@@ -2670,9 +2689,21 @@ def _run_background_integrity_scan(
             scan_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
             # Persist the scan-started stamp on this DB so a crash mid-scan is
             # detectable cross-process via the staleness window above.
-            _record_scan_started(scan_conn, spec, now=started_at)
-            scan_conn.commit()
-            result = check_external_content_fts_integrity(scan_conn, spec)
+            try:
+                _record_scan_started(scan_conn, spec, now=started_at)
+                scan_conn.commit()
+            except sqlite3.DatabaseError as exc:
+                logger.warning(
+                    "Background FTS integrity-check could not record scan start for '%s': %s",
+                    spec.table_name,
+                    exc,
+                )
+            # Serialize the FTS5 integrity-check under write ownership (#704):
+            # FTS5's 'integrity-check' command issues a write against shadow
+            # tables inside a savepoint, so concurrent startup scans across
+            # processes can race if left unserialized.
+            with _fts_repair_ownership(scan_conn):
+                result = check_external_content_fts_integrity(scan_conn, spec)
         finally:
             scan_conn.close()
 
@@ -2680,23 +2711,33 @@ def _run_background_integrity_scan(
         try:
             meta_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
             status = result.get("status")
-            if status == "pass":
-                _record_integrity_checked(meta_conn, spec, now=started_at)
-                _clear_integrity_failed(meta_conn, spec)
-            elif status == "fail":
-                _record_integrity_failed(
-                    meta_conn, spec, detail=result.get("detail", ""), now=started_at
-                )
+            try:
+                if status == "pass":
+                    _record_integrity_checked(meta_conn, spec, now=started_at)
+                    _clear_integrity_failed(meta_conn, spec)
+                elif status == "fail":
+                    _record_integrity_failed(
+                        meta_conn, spec, detail=result.get("detail", ""), now=started_at
+                    )
+                    logger.warning(
+                        "Background FTS integrity-check found corruption in '%s': %s. "
+                        "Run `/lcm doctor repair apply` to rebuild the index.",
+                        spec.table_name,
+                        result.get("detail", ""),
+                    )
+                # 'unchecked' (e.g. a read-only DB): leave the throttle marker unset
+                # so the next bind retries; do not stamp or flag.
+                _clear_scan_started(meta_conn, spec, expected=started_at)
+                meta_conn.commit()
+            except sqlite3.DatabaseError as exc:
+                # Isolate the failure recorder (#704): if the metadata index
+                # itself is damaged, log and continue rather than latching a
+                # persistent failure.
                 logger.warning(
-                    "Background FTS integrity-check found corruption in '%s': %s. "
-                    "Run `/lcm doctor repair apply` to rebuild the index.",
+                    "Background FTS integrity-check could not persist status for '%s': %s",
                     spec.table_name,
-                    result.get("detail", ""),
+                    exc,
                 )
-            # 'unchecked' (e.g. a read-only DB): leave the throttle marker unset
-            # so the next bind retries; do not stamp or flag.
-            _clear_scan_started(meta_conn, spec, expected=started_at)
-            meta_conn.commit()
         finally:
             meta_conn.close()
     except Exception:  # pragma: no cover - defensive

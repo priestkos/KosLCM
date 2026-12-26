@@ -1,13 +1,15 @@
 <p align="center">
-  <img src="docs/banner.png" alt="HERMES-LCM" width="800">
+  <img src="docs/banner.png" alt="KosLCM" width="800">
 </p>
 
-[![CI](https://github.com/stephenschoettler/hermes-lcm/actions/workflows/ci.yml/badge.svg)](https://github.com/stephenschoettler/hermes-lcm/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/stephenschoettler/hermes-lcm)](https://github.com/stephenschoettler/hermes-lcm/releases)
-[![Python 3.11-3.14](https://img.shields.io/badge/Python-3.11--3.14-3776AB?logo=python&logoColor=white)](https://github.com/stephenschoettler/hermes-lcm/actions/workflows/ci.yml)
+[![Python 3.11-3.14](https://img.shields.io/badge/Python-3.11--3.14-3776AB?logo=python&logoColor=white)](https://github.com/priestkos/KosLCM)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Lossless Context Management plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent).**
+# KosLCM
+
+**Hardened fork of [stephenschoettler/hermes-lcm](https://github.com/stephenschoettler/hermes-lcm) — Lossless Context Management plugin (`kos-lcm`) for [Hermes Agent](https://github.com/NousResearch/hermes-agent).**
+
+> Drop-in replacement for `hermes-lcm`: keeps full compatibility with existing `lcm.db` databases, `lcm-large-outputs/` payloads, `context.engine: lcm`, `LCM_*` environment variables, and all `lcm_*` tools. See [`CHANGELOG.md`](CHANGELOG.md) for the v1.1.0 hardening fixes.
 
 > Bounded context, unbounded memory. Nothing is ever lost.
 

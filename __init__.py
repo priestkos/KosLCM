@@ -408,11 +408,11 @@ def register(ctx):
     if callable(register_skill):
         try:
             register_skill(
-                "hermes-lcm",
+                "kos-lcm",
                 skill_root / "SKILL.md",
                 description=(
                     "Use, configure, diagnose, and recall exact evidence "
-                    "with the Hermes-LCM lossless context plugin."
+                    "with the KosLCM lossless context plugin."
                 ),
             )
         except Exception as exc:

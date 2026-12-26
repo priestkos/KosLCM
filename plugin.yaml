@@ -1,7 +1,7 @@
-name: hermes-lcm
-version: 1.0.0-rc.1
-description: "Lossless Context Management — standalone Hermes plugin with a DAG-based context engine that never loses a message"
-author: "Voltropy / Hermes Community"
+name: kos-lcm
+version: 1.1.0
+description: "KosLCM — hardened fork of Hermes-LCM lossless context management with DAG summaries, FTS reliability fixes, and Windows stability improvements"
+author: "priestkos (forked from Voltropy / Hermes Community)"
 provides_tools:
   - lcm_grep
   - lcm_recall

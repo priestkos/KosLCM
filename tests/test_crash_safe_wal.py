@@ -78,11 +78,13 @@ class TestConfigureConnectionPragmas:
         assert val == 67_108_864, f"expected journal_size_limit=67108864, got {val}"
 
     def test_mmap_size(self, db_path: Path):
+        import sys
         conn = sqlite3.connect(str(db_path))
         configure_connection(conn)
         val = conn.execute("PRAGMA mmap_size").fetchone()[0]
         conn.close()
-        assert val == 268_435_456, f"expected mmap_size=268435456, got {val}"
+        expected = 0 if sys.platform == "win32" else 268_435_456
+        assert val == expected, f"expected mmap_size={expected}, got {val}"
 
 
 # --------------------------------------------------------------------------- #

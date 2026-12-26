@@ -990,7 +990,29 @@ def _doctor_repair_apply_text(engine) -> str:
     join_background_integrity_scans()
 
     conn = engine._store.connection
+    reindexed_indexes: list[str] = []
     try:
+        # Check for regular B-tree index corruption (e.g. missing row from
+        # idx_msg_conversation_session) and REINDEX those named indexes before
+        # rebuilding FTS5 virtual tables.
+        ic_rows = conn.execute("PRAGMA integrity_check(100)").fetchall()
+        indexes_to_reindex: list[str] = []
+        for (detail,) in ic_rows:
+            if not isinstance(detail, str) or detail == "ok":
+                continue
+            m = re.search(r"\bindex\s+([A-Za-z_][A-Za-z0-9_]*)\b", detail)
+            if m and m.group(1) not in indexes_to_reindex:
+                indexes_to_reindex.append(m.group(1))
+        for idx_name in indexes_to_reindex:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                (idx_name,),
+            ).fetchone()
+            if exists:
+                conn.execute(f'REINDEX "{idx_name}"')
+                reindexed_indexes.append(idx_name)
+        if reindexed_indexes:
+            conn.commit()
         messages_result = repair_external_content_fts(conn, build_message_fts_spec())
         nodes_result = repair_external_content_fts(conn, build_nodes_fts_spec())
     except sqlite3.Error as exc:
@@ -1010,6 +1032,7 @@ def _doctor_repair_apply_text(engine) -> str:
         f"database_path: {backup['db_path']}",
         f"backup_path: {backup['backup_path']}",
         f"backup_size: {_fmt_size(int(backup['backup_size']))}",
+        f"reindexed_indexes: {', '.join(reindexed_indexes) if reindexed_indexes else 'none'}",
         f"messages_fts_rebuilt: {_fmt_bool(messages_result['rebuilt'])}",
         f"messages_fts_triggers_recreated: {_fmt_bool(messages_result['triggers_recreated'])}",
         f"messages_fts_degraded: {_fmt_bool(messages_result['degraded'])}",

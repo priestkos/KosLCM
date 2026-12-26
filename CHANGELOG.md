@@ -2,6 +2,22 @@
 
 This repo also publishes GitHub Releases. This file is the repo-root release surface for operators who want the recent release arc without leaving the checkout.
 
+## v1.1.0 (KosLCM) - 2026-12-26
+
+Hardened fork of `stephenschoettler/hermes-lcm` (`6d5b946`), keeping drop-in compatibility with existing `lcm.db` databases, `lcm-large-outputs/` payloads, `context.engine: lcm`, `LCM_*` environment variables, and `lcm_*` tools.
+
+### Fixed
+
+- Guard `compaction.py:_compress_impl()` against `sqlite3.DatabaseError` during `_ingest_messages()` so a corrupted derived FTS index (`messages_fts`) degrades gracefully like per-turn `ingest()` instead of aborting the turn (upstream #744).
+- Expose `summary_target_ratio = 0.0` on `LCMEngine` for Hermes core's `idle_compaction_admission` (upstream PR #731).
+- Serialize background FTS5 `integrity-check` behind `_fts_repair_ownership()` and isolate failure-recorder metadata writes from `sqlite3.DatabaseError` so concurrent startup scans cannot corrupt `messages_fts` or latch permanent plugin-load failures (upstream #704).
+- Default SQLite `PRAGMA mmap_size=0` on Windows (overridable via `LCM_SQLITE_MMAP_SIZE`) to eliminate memory-mapped WAL index corruption under concurrent Windows processes.
+- Use two-stage FTS5 CTE search with deterministic `store_id DESC` tie-breaker in `MessageStore.search()` so `snippet()` and full content are hydrated only for the returned page, preventing `lcm_recall` timeouts on large stores (upstream #709 / PR #737).
+- Prevent `_overflow_recovery_assembly_cap()` from collapsing to 1 token and returning an empty transcript when system-prompt overhead exceeds `LCM_MAX_ASSEMBLY_TOKENS` (upstream #742).
+- Stop creating empty `lcm_lifecycle_state` rows for ignored/stateless sessions so `lcm_doctor` does not warn after every ignored cron run (upstream #672 / PR #743).
+- Raise `_SESSION_END_BUSY_TIMEOUT_MS` default from 50 ms to 500 ms (overridable via `LCM_SESSION_END_BUSY_TIMEOUT_MS`) for multi-session finalization reliability (upstream #662).
+- Extend `/lcm doctor repair apply` to also `REINDEX` broken regular B-tree indexes reported by `PRAGMA integrity_check` before rebuilding FTS5 tables.
+
 ## Unreleased
 
 ### Fixed

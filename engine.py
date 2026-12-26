@@ -587,7 +587,10 @@ class _RollupMaintenanceScheduler:
 
 _ROLLUP_MAINTENANCE_SCHEDULER = _RollupMaintenanceScheduler()
 
-_SESSION_END_BUSY_TIMEOUT_MS = 50
+_SESSION_END_BUSY_TIMEOUT_MS = max(
+    50,
+    int(os.environ.get("LCM_SESSION_END_BUSY_TIMEOUT_MS", "500") or 500),
+)
 _CODEX_GPT55_COMPACTION_THRESHOLD = 0.85
 _TOTAL_COMPACTIONS_SCOPE = "current_conversation"
 
@@ -626,6 +629,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
          lcm_expand) to search and drill into compacted history
       5. Active context = system prompt + DAG summaries + fresh tail
     """
+
+    # Hermes core reads ``summary_target_ratio`` off the active context engine
+    # without a guard (idle_compaction_admission). 0.0 means "no theoretical
+    # floor", matching core's guarded fallback (upstream PR #731).
+    summary_target_ratio: float = 0.0
 
     @staticmethod
     def _coerce_threshold_tokens_cap(value):
@@ -2083,7 +2091,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         *,
         conversation_id: str | None = None,
     ) -> None:
-        state = self._lifecycle.bind_session(session_id, conversation_id=conversation_id)
+        # Ignored and stateless sessions never store anything, so a new row for
+        # one would stay empty and lcm_doctor would warn about it (#672).
+        state = self._lifecycle.bind_session(
+            session_id,
+            conversation_id=conversation_id,
+            create=not self._session_ignored and not self._session_stateless,
+        )
         self._conversation_id = state.conversation_id
         self._lcm_session_last_conversation_id[session_id] = state.conversation_id
         self._last_compacted_store_id = state.current_frontier_store_id
@@ -7212,7 +7226,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         message_tokens = count_messages_tokens(messages)
         overhead_tokens = max(0, observed_tokens - message_tokens)
-        return max(1, assembly_cap - overhead_tokens)
+        remaining = assembly_cap - overhead_tokens
+        if remaining < 1:
+            # System-prompt overhead alone exceeds assembly_cap: clamping to 1
+            # drops all messages and produces an empty transcript (#742). Keep
+            # the full cap as best-effort so L3 truncation converges instead.
+            return assembly_cap
+        return remaining
 
     def _effective_assembly_token_cap(self) -> Optional[int]:
         """Return the active assembly cap, if any.

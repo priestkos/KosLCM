@@ -13,8 +13,8 @@
 # never has to track plugin.yaml.
 
 [project]
-name = "hermes-lcm"
-version = "0.0.0"
+name = "kos-lcm"
+version = "1.1.0"
 requires-python = ">=3.11"
 dependencies = []
 
