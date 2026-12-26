@@ -127,6 +127,13 @@ from .message_analysis import (
 from .fresh_tail import FreshTailBoundary, resolve_fresh_tail_boundary
 from .message_patterns import compile_message_patterns, matches_message_pattern
 from .aux_session import AuxiliarySessionMixin
+from .periodic_backup import (
+    LeaseHandle,
+    Registration,
+    backup_status,
+    acquire_backup_lease,
+    release_backup_lease,
+)
 from .placeholder_ledger import PlaceholderLedgerMixin
 from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 from .compaction import CompactionMixin, compress_boundary_fingerprint
@@ -728,6 +735,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                  hermes_home: str = ""):
         self._config = config or LCMConfig.from_env()
         self._hermes_home = hermes_home
+        self._periodic_backup_registration = Registration(
+            "disabled", "not_yet_registered"
+        )
+        self._periodic_backup_lease_handle: LeaseHandle | None = None
         self._assertion_extraction_metrics_lock = threading.RLock()
         self._assertion_extraction_idle = threading.Event()
         self._assertion_extraction_idle.set()
@@ -1081,12 +1092,36 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     model=self._assertion_extraction_model(),
                     timeout_seconds=self._assertion_extraction_timeout(),
                 )
+            self._acquire_periodic_backup_lease()
         except Exception:
             self._close_storage()
             raise
 
+    def _acquire_periodic_backup_lease(self, *, preserve_prior_on_error: bool = False) -> None:
+        """Refresh optional backup presentation without weakening exact ownership."""
+        prior = self._periodic_backup_lease_handle
+        try:
+            registration, acquired = acquire_backup_lease(self)
+        except Exception as exc:
+            logger.warning("LCM periodic backup registration failed")
+            registration = Registration("error", f"registration_failed:{type(exc).__name__}")
+            acquired = None
+        self._periodic_backup_registration = registration
+        if acquired is not None:
+            self._periodic_backup_lease_handle = acquired
+            if prior is not None:
+                release_backup_lease(prior)
+        elif not preserve_prior_on_error:
+            self._periodic_backup_lease_handle = None
+
+    def _release_periodic_backup_lease(self) -> None:
+        handle = getattr(self, "_periodic_backup_lease_handle", None)
+        self._periodic_backup_lease_handle = None
+        release_backup_lease(handle)
+
     def _close_storage(self) -> None:
         """Best-effort close of currently bound SQLite helpers."""
+        self._release_periodic_backup_lease()
         self._clear_session_end_evidence()
         for attr in (
             "_adaptive_retrieval",
@@ -1185,6 +1220,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             store = getattr(self, "_store", None)
             if store is not None:
                 store._hermes_home = hermes_home
+            self._acquire_periodic_backup_lease(preserve_prior_on_error=True)
             self._reset_profile_runtime_state()
             logger.info("LCM rebound Hermes home for configured database path %s", hermes_home)
             return True
@@ -4502,6 +4538,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "threshold_tokens": self.threshold_tokens,
             "last_compression_status": self._last_compression_status,
             "last_compression_noop_reason": self._last_compression_noop_reason,
+            "periodic_backup": backup_status(self),
             "threshold_full_sweep": dict(self._last_threshold_full_sweep),
             "ingest_failure_count": self._ingest_failure_count,
             "consecutive_ingest_failures": self._consecutive_ingest_failures,
@@ -7791,6 +7828,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._manual_close_base = None
         self._clear_session_end_evidence()
         self._unregister_active_engine_binding()
+        self._release_periodic_backup_lease()
         if self._adaptive_retrieval is not None:
             self._adaptive_retrieval.close()
         self._store.close()

@@ -274,6 +274,10 @@ environment variables:
 | `LCM_ROLLUP_BUILDS_PER_PASS` | `2` | Maximum rollups built by one automatic pass or `/lcm rollups rebuild` command |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `~/.hermes/hermes-lcm.db`. |
+| `LCM_PERIODIC_BACKUP_ENABLED` | `false` | Opt in to process-local, best-effort verified backup publication |
+| `LCM_PERIODIC_BACKUP_INTERVAL_SECONDS` | `3600` | Positive finite interval between generation attempts |
+| `LCM_PERIODIC_BACKUP_KEEP_LAST` | `3` | Positive integer count of immutable generations to retain |
+| `LCM_PERIODIC_BACKUP_DESTINATION` | empty | Existing private local destination (see setup below); required when enabled |
 | `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup (previous behavior); a negative value never checks on startup. Structural checks always run regardless. |
 | `LCM_ENABLE_SLASH_COMMAND` | `false` | Enable the optional `/lcm` operator command surface |
 | `LCM_EMBEDDINGS_ENABLED` | `false` | Opt in to embedding warmup, backfill, and semantic retrieval storage |
@@ -291,6 +295,51 @@ environment variables:
 | `LCM_EMPTY_LIFECYCLE_GC_ENABLED` | `true` | Master toggle for automatic pruning of lifecycle rows for sessions that never ingested any messages or summary nodes |
 | `LCM_EMPTY_LIFECYCLE_GC_THRESHOLD` | `200` | Number of lifecycle rows at which the GC pass fires (default 200 so fresh installs skip the work) |
 | `LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS` | `24` | Automatic GC only deletes empty lifecycle rows at least this old; set `0` only in trusted/test environments that intentionally want immediate empty-row pruning |
+
+### Optional periodic verified backups
+
+Set `LCM_PERIODIC_BACKUP_ENABLED=true` and `LCM_PERIODIC_BACKUP_DESTINATION`
+to a dedicated, existing private directory. The payload directory must also
+exist, even if empty: `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH` or the engine
+home's `lcm-large-outputs`. Use local storage without links or junctions.
+On Windows use a fixed drive and ACLs owned by your account with access
+restricted to that user, SYSTEM and Administrators (for example directories
+created with Python 3.13+ `Path.mkdir(mode=0o700)`). Windows `chmod` alone
+is insufficient. On POSIX use owner-only directories and files (0700/0600).
+The backup contains **unencrypted** conversation data; protect it like the source.
+
+The first attempt runs on engine startup, then after each configured interval.
+Clones share one worker per canonical database in a process. Do not run two
+publishers against the same destination. This does not change `/lcm backup`
+or rotate. Disabled mode starts no worker and does no backup I/O.
+`/lcm status` and the bound `lcm_status` tool report `periodic_backup`:
+`active` means scheduled, not necessarily successful. Check `last_success_ns`
+(Unix nanoseconds, current worker history) and `reason`. Ordinary failures
+retry after the interval. For `error` correct registration settings; for
+`suspended` inspect the source root and pointer before restarting. Never
+replace a damaged pointer with a guessed generation.
+
+The worker uses SQLite online backup, verifies integrity and hashes the
+snapshot and referenced message/tool-call JSON payloads. A missing or invalid
+payload prevents publication. Limits: 256 MiB per payload, 1 MiB per metadata
+file. A private `lcm-<source digest>` directory holds generation directories
+and an atomically replaced `latest-good.json`. Only after checking the new
+pointer does retention prune older verified generations. Unrecognized,
+damaged or interrupted entries may remain for manual review. The pointer and
+hashes detect accidental changes, not malicious same-user writers. This is
+not a power-loss guarantee, coordinated multi-process snapshot, or automatic
+restore service.
+
+For a recovery drill, stop publishers, work on a private **copy**, and check
+that the pointer names a direct `generation-<32 lowercase hex>` child. Verify
+the SHA-256 of `manifest.json` against `manifest_sha256`, then check generation,
+source ID, filenames, sizes and SHA-256 values against the manifest. Reject
+links and unexpected entries. Copy `lcm.db` to an empty isolated home (no stale
+WAL/SHM files) and the listed JSON payloads into its `lcm-large-outputs`.
+Keep backups disabled and override any production database or payload paths.
+Run SQLite `PRAGMA integrity_check` and verify recovery of a known message
+and its externalized content before considering a manual restore. Never
+open the published generation for writing or overwrite a live database.
 
 ### Evidence and adaptive retrieval (0.21 RC)
 
