@@ -1455,6 +1455,22 @@ def test_summary_prefers_verbatim_fact_and_cites_late_source(recall_engine, monk
     assert fact in hit["content"]
 
 
+@pytest.mark.parametrize("query", ["cobalt/orchid", "👩‍💻"])
+def test_recall_search_timeout_is_not_empty_coverage(recall_engine, monkeypatch, query):
+    recall_engine._config.embeddings_enabled = False
+
+    def overdue(*args, **kwargs):
+        raise TimeoutError("private database detail")
+
+    method = "_search_like" if query == "👩‍💻" else "search"
+    monkeypatch.setattr(type(recall_engine._store), method, overdue)
+    payload = _recall(recall_engine, monkeypatch, query=query, include="verbatim")
+    assert payload["provenance"]["coverage"]["fts"] == "none"
+    assert payload["hits"] == [] and payload["degraded"]
+    assert "private database detail" not in json.dumps(payload)
+    assert payload["timeout"] is True
+
+
 def test_recall_store_failure_is_not_an_empty_success(recall_engine, monkeypatch):
     recall_engine._config.embeddings_enabled = False
 

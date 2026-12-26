@@ -2536,7 +2536,10 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         except Exception as exc:
             logger.warning("Message search failed: %s", exc)
             if is_recall:
-                return json.dumps({"error": "message search failed"})
+                return json.dumps({
+                    "error": "message search failed",
+                    "timeout": isinstance(exc, TimeoutError),
+                })
 
     # Summary-node search is intentionally current-session only. Cross-session
     # DAG expansion is deferred; returning summary hits without an expansion
