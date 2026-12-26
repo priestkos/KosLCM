@@ -627,12 +627,20 @@ class CompactionMixin:
                     sweep_stop_reason = "raw_prefix_drained"
                 break
 
+            # Resolve occurrence-level lineage before dropping summary-shaped
+            # text. A literal paste can share the exact generated wrapper.
+            store_ids = self._get_store_id_map_for_messages(working_messages[leading_anchor_count:])
             candidate_start = leading_anchor_count
             while (
                 candidate_start < fresh_tail_start
                 and working_messages[candidate_start] is not former_prompt
                 and self._is_replayed_context_scaffold_message(working_messages[candidate_start])
             ):
+                candidate = working_messages[candidate_start]
+                if (id(candidate) in store_ids and candidate.get("role") in ("user", "assistant")
+                        and not candidate.get("_compressed_summary")
+                        and not self._preserved_objective_context_content(candidate)):
+                    break
                 candidate_start += 1
             if candidate_start > leading_anchor_count:
                 dropped_replayed_scaffold_messages = True
@@ -645,9 +653,7 @@ class CompactionMixin:
                     break
 
             if candidate_start < fresh_tail_start:
-                self._current_compress_store_ids_by_message_id = self._get_store_id_map_for_messages(
-                    working_messages[leading_anchor_count:]
-                )
+                self._current_compress_store_ids_by_message_id = store_ids
                 if former_prompt is not None and leading_anchor_count == 1:
                     self._current_compress_store_ids_by_message_id[id(former_prompt)] = retained["prompt"]
                 compactable_pairs = list(

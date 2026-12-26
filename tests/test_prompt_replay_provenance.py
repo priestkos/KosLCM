@@ -61,3 +61,35 @@ def test_raw_replay_count_is_conversation_local(tmp_path):
     with session(tmp_path) as engine:
         rows = engine._store.get_session_messages("shared")
         assert [r["conversation_id"] for r in rows] == ["old", "old", "current", "current"]
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_literal_summary_in_raw_backlog_has_expandable_lineage(tmp_path, monkeypatch, role):
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summary)
+    with session(tmp_path) as engine:
+        engine.compress([anchor()[0], {"role": role, "content": LITERAL}, *backlog(),
+                         {"role": "user", "content": "new task"}])
+        row = engine._store.get_session_messages("shared")[1]
+        assert row["content"] == LITERAL
+        node = engine._dag.get_session_nodes("shared")[0]
+        assert row["store_id"] in node.source_ids
+
+
+def test_merged_tool_call_is_not_discardable_scaffolding(tmp_path):
+    with session(tmp_path) as engine:
+        merged = {"role": "assistant", "content": LITERAL + "\n\n---\n\nchecking",
+                  "tool_calls": [{"id": "a", "function": {"name": "check", "arguments": "{}"}}]}
+        assert not engine._is_replayed_context_scaffold_message(merged)
+
+
+def test_local_rendering_quoted_as_prompt_only_appears_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summary)
+    with session(tmp_path) as engine:
+        engine.compress(anchor() + backlog())
+        node = engine._dag.get_session_nodes("shared")[0]
+        quoted = (f"[Recent Summary (d0, node {node.node_id})]\n{node.summary}\n"
+                  f"[Expand for details: {node.expand_hint}]")
+        prompt = {"role": "user", "content": quoted}
+        view = engine._assemble_context(anchor()[0], [prompt, *backlog()[-2:]], preserve_leading_user=True)
+        assert view[1] == prompt
+        assert sum(m["content"].count(quoted) for m in view) == 1

@@ -4960,6 +4960,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 "[Note: This conversation uses Lossless Context Management (LCM)." in content
                 and "Earlier turns have been compacted into hierarchical summaries below." in content
             )
+        if role == "assistant" and msg.get("tool_calls"):
+            # An assembled summary can share a turn with a real call.
+            return False
         if content.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX):
             return True
         if "[Expand for details:" not in content:
@@ -7251,6 +7254,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     if _save_assembly is not None:
                         nodes_by_part[summary_parts[-1]] = node
 
+        if preserve_leading_user and len(result) == 2:
+            # A prompt quoting an exact local rendering is already visible.
+            summary_parts = [part for part in summary_parts if part != result[1].get("content")]
         summary_message = None
         if summary_parts:
             selected_parts = summary_parts
