@@ -437,6 +437,14 @@ state / cache-break signals.
 
 ### Reading threshold, cache, and usage fields
 
+For example, when Hermes reports 400,000 tokens for `gpt-5.5` on `openai-codex`,
+KosLCM reports `raw_context_length` of 400,000 but uses `context_length` of
+272,000. With automatic threshold adjustment enabled, an inherited Hermes
+`compression.threshold` of 0.68 becomes 0.85 for this route. Compare
+`configured_context_threshold` with `context_threshold` to see the change.
+An explicit `LCM_CONTEXT_THRESHOLD` or `lcm.context_threshold` takes precedence.
+Do not apply this example to the same model on other providers.
+
 These status fields answer different questions:
 
 - `context_length` and `effective_context_length_cap` describe the active window

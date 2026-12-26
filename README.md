@@ -376,6 +376,10 @@ known-good rolling backup.
 
 ## Configuration
 
+If compaction starts sooner than expected, compare `raw_context_length` with
+`context_length` in `lcm_status`. KosLCM uses the effective window for the active
+route. See [how to read thresholds and usage](docs/operator-guide.md#reading-threshold-cache-and-usage-fields).
+
 Most installs only need `plugins.enabled` and `context.engine: lcm`.
 
 ### Common settings
