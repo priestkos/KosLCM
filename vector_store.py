@@ -1584,7 +1584,7 @@ class VectorStore:
                 break
             batch = candidate_ids[start:start + batch_rows]
             rowids, embedded_ids, kinds, scores = score_batch(batch, cache_batches)
-            scanned += len(batch)
+            scanned += len(scores)
             best.extend(
                 (int(rowid), str(embedded_id), float(score), str(kind))
                 for rowid, embedded_id, score, kind in zip(
@@ -2287,13 +2287,35 @@ class VectorStore:
             limit=k,
             score_batch=score_batch,
         )
-        coverage = "bounded" if stopped_early else candidate_coverage
-        scanned = total = None
-        if coverage == "bounded":
-            scanned = scanned_rows
-            if not stopped_early:
-                total = self._count_embedded_vectors(identity, chunk=False)
-        return KNNResult(candidates, coverage=coverage, scanned=scanned, total=total)
+        return self._exact_scan_result(
+            candidates, scanned_rows, stopped_early, candidate_coverage,
+            len(scan_ids), identity, chunk=False,
+        )
+
+    def _exact_scan_result(
+        self,
+        candidates: list[tuple[str, float, str]],
+        scanned: int,
+        stopped_early: bool,
+        candidate_coverage: str,
+        candidate_count: int,
+        identity: str,
+        *,
+        chunk: bool,
+    ) -> KNNResult:
+        if stopped_early:
+            # Never start a count after the deadline or label unvisited rows corrupt.
+            return KNNResult(candidates, coverage="bounded", scanned=scanned)
+        total = (
+            candidate_count if candidate_coverage == "full"
+            else self._count_embedded_vectors(identity, chunk=chunk)
+        )
+        if scanned < candidate_count:
+            return KNNResult(
+                candidates, coverage="bounded" if scanned else "none",
+                reason="malformed_vectors_skipped", scanned=scanned, total=total,
+            )
+        return KNNResult(candidates, coverage=candidate_coverage, scanned=scanned, total=total)
 
     def _scan_limits(
         self, *, full_scan: bool, scan_max_rows: int
@@ -2919,13 +2941,10 @@ class VectorStore:
             limit=k,
             score_batch=score_batch,
         )
-        coverage = "bounded" if stopped_early else candidate_coverage
-        scanned = total = None
-        if coverage == "bounded":
-            scanned = scanned_rows
-            if not stopped_early:
-                total = self._count_embedded_vectors(identity, chunk=True)
-        return KNNResult(candidates, coverage=coverage, scanned=scanned, total=total)
+        return self._exact_scan_result(
+            candidates, scanned_rows, stopped_early, candidate_coverage,
+            len(scan_ids), identity, chunk=True,
+        )
 
     def _current_chunk_profile(self) -> sqlite3.Row | None:
         """The active profile registered under task='chunk' (most recent)."""

@@ -403,6 +403,68 @@ def _seed_scan_corpus(dag, store, size, *, gold_vector, filler_vector):
     return gold
 
 
+def test_full_scan_reaches_best_vector_outside_recency_bound(tmp_path):
+    db_path = tmp_path / "full-scan.db"
+    dag = SummaryDAG(db_path)
+    store = VectorStore(db_path, bounded_scan_rows=1)
+    try:
+        oldest = _add_summary(dag, created_at=1.0)
+        newest = _add_summary(dag, created_at=2.0)
+        store.register_profile("full-scan", "local", 2)
+        _record_embedding(store, oldest, "summary", "full-scan", [1.0, 0.0])
+        _record_embedding(store, newest, "summary", "full-scan", [0.0, 1.0])
+
+        bounded = store.knn([1.0, 0.0], k=1, model="full-scan")
+        exhaustive = store.knn(
+            [1.0, 0.0],
+            k=1,
+            model="full-scan",
+            full_scan=True,
+        )
+
+        assert bounded.coverage == "bounded"
+        assert [row[0] for row in bounded] == [str(newest)]
+        assert exhaustive.coverage == "full"
+        assert exhaustive.reason is None
+        assert exhaustive.scanned == exhaustive.total == 2
+        assert [row[0] for row in exhaustive] == [str(oldest)]
+    finally:
+        store.close()
+        dag.close()
+
+
+def test_full_scan_reports_incomplete_coverage_when_vector_decode_fails(tmp_path):
+    db_path = tmp_path / "full-scan-malformed.db"
+    dag = SummaryDAG(db_path)
+    store = VectorStore(db_path, bounded_scan_rows=1)
+    try:
+        valid = _add_summary(dag, created_at=1.0)
+        malformed = _add_summary(dag, created_at=2.0)
+        store.register_profile("full-scan", "local", 2)
+        _record_embedding(store, valid, "summary", "full-scan", [1.0, 0.0])
+        _record_embedding(store, malformed, "summary", "full-scan", [0.0, 1.0])
+        store.connection.execute(
+            "UPDATE lcm_embedding_vectors SET vec = ? WHERE embedded_id = ?",
+            (sqlite3.Binary(b"\x00"), str(malformed)),
+        )
+
+        result = store.knn(
+            [1.0, 0.0],
+            k=2,
+            model="full-scan",
+            full_scan=True,
+        )
+
+        assert result.coverage == "bounded"
+        assert result.reason == "malformed_vectors_skipped"
+        assert result.scanned == 1
+        assert result.total == 2
+        assert [row[0] for row in result] == [str(valid)]
+    finally:
+        store.close()
+        dag.close()
+
+
 def test_full_scan_batches_the_whole_corpus_and_reaches_the_oldest(tmp_path):
     """F31 §2: with full_scan the bound is a BATCH SIZE, not a recency window.
 
