@@ -422,8 +422,8 @@ def test_plugin_entrypoint_registers_lcm_context_engine():
     assert engine.name == "lcm"
     identity = engine.get_status()["runtime_identity"]
     repo_root = Path(__file__).resolve().parent.parent
-    assert identity["plugin_name"] == "hermes-lcm"
-    assert identity["plugin_version"] == "1.0.0-rc.1"
+    assert identity["plugin_name"] == "kos-lcm"
+    assert identity["plugin_version"] == "1.1.0"
     assert Path(identity["plugin_path"]) == repo_root
     assert identity["database_path_source"] in {"config.database_path", "hermes_home", "default_home"}
     assert identity["plugin_git_commit"]
@@ -574,7 +574,7 @@ def test_plugin_entrypoint_registers_bundled_skill_and_active_lcm_recall_policy(
 
     assert len(registered_skills) == 1
     name, path, description = registered_skills[0]
-    assert name == "hermes-lcm"
+    assert name == "kos-lcm"
     skill_md = Path(module.__file__).resolve().parent / "skills" / "hermes-lcm" / "SKILL.md"
     assert path == skill_md
     assert path.is_file()

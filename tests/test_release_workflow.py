@@ -3,8 +3,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
-RELEASE_VERSION = "1.0.0-rc.1"
-RELEASE_NOTES = REPO_ROOT / ".github" / "release-notes" / f"v{RELEASE_VERSION}.md"
+RELEASE_VERSION = "1.1.0"
+UPSTREAM_RC = "1.0.0-rc.1"
+RELEASE_NOTES = REPO_ROOT / ".github" / "release-notes" / f"v{UPSTREAM_RC}.md"
 
 
 def test_release_workflow_requires_curated_tag_specific_notes():
@@ -35,10 +36,11 @@ def test_release_candidate_identity_surfaces_are_synchronized():
         REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml"
     ).read_text(encoding="utf-8")
 
+    assert "name: kos-lcm" in manifest
     assert f"version: {RELEASE_VERSION}" in manifest
-    assert f"hermes-lcm v{RELEASE_VERSION} (15 tools)" in readme
-    assert f"hermes-lcm v{RELEASE_VERSION} (15 tools)" in operator_guide
-    assert f"## v{RELEASE_VERSION} - " in changelog
+    assert f"kos-lcm v{RELEASE_VERSION} (15 tools)" in readme
+    assert f"kos-lcm v{RELEASE_VERSION} (15 tools)" in operator_guide
+    assert f"## v{RELEASE_VERSION} (KosLCM) - " in changelog
     assert f"v{RELEASE_VERSION}, main, or commit SHA" in bug_report
 
 
@@ -94,7 +96,7 @@ def test_preanswer_guide_discloses_inherited_embedding_provider_behavior():
 def test_release_candidate_notes_cover_only_the_merged_release_scope():
     notes = RELEASE_NOTES.read_text(encoding="utf-8")
 
-    assert notes.startswith(f"# hermes-lcm v{RELEASE_VERSION}\n")
+    assert notes.startswith(f"# hermes-lcm v{UPSTREAM_RC}\n")
     assert "#526" in notes
     assert "#557" in notes
     assert "#570" in notes

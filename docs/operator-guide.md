@@ -188,7 +188,7 @@ Typical output:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm v1.0.0-rc.1 (15 tools)
+  ✓ kos-lcm v1.1.0 (15 tools)
 
 Provider Plugins:
   Context Engine: lcm
