@@ -5636,6 +5636,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             ignored_messages=ignored_original_messages,
         )
         restored_prefix = None
+        replayed_body_end = 0
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = [
                 original_msg
@@ -5665,6 +5666,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                                                    cursor=cursor, incoming=n,
                                                    session_count=self._store.get_session_count(self._session_id),
                                                    stored_tail_count=cursor - 1)
+            elif ((proof := self._retained_view(reconcile_messages, allow_changed_system=True))
+                  and proof.get("changed_system")):
+                # Keep this exception local to the cold ingest. Only the body
+                # is witnessed until the replacement system has been stored.
+                replayed_body_end, persist_system = self._retained_cursor(
+                    reconcile_messages, proof, self._store.replay_count(self._session_id, self._conversation_id),
+                    changed_system=True,
+                )
+                self._ingest_cursor = 0 if persist_system else replayed_body_end
             else:
                 self._ingest_cursor = self._reconcile_ingest_cursor_from_store(reconcile_messages)
             self._ingest_cursor_needs_reconcile = False
@@ -5780,6 +5790,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
             for offset, (original_msg, replay_msg) in enumerate(zip(original_new_messages, new_messages)):
                 absolute_idx = cursor + offset
+                if 0 < absolute_idx < replayed_body_end:
+                    continue
                 replay_text = text_content_for_pattern_matching(replay_msg.get("content")) or ""
                 original_text = text_content_for_pattern_matching(original_msg.get("content")) or ""
                 volatile_placeholder = self._is_volatile_ignored_quarantine_placeholder(

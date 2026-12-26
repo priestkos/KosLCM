@@ -524,7 +524,7 @@ class CompactionMixin:
                 )
             )
             return sanitized_messages
-        retained = self._retained_view(working_messages)
+        retained = self._retained_view(working_messages, allow_changed_system=True)
         assembled_input = working_messages
         pressure_messages = messages if len(messages) == len(working_messages) else working_messages
         former_prompt = None

@@ -112,3 +112,44 @@ def test_annotated_system_requires_matching_scoped_source(tmp_path, structured, 
         assert len(rows) == (3 if changed else 2)
         if changed:
             assert "different" in rows[-1]["content"]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_changed_system_only_credits_complete_retained_body(tmp_path, monkeypatch, partial):
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summary)
+    raw = anchor() + backlog()
+    with session(tmp_path) as engine:
+        view = engine.compress(raw)
+        assert len(view) > 2 and engine._retained_view(view)
+    changed = {"role": "system", "content": "new host policy"}
+    delta = {"role": "user", "content": "continue"}
+    body = view[1:-1] if partial else view[1:]
+    incoming = [changed, *body, delta]
+    with session(tmp_path) as engine:
+        engine.ingest(incoming)
+        rows = engine._store.get_session_messages("shared")
+        expected = raw + (incoming if partial else [changed, delta])
+        assert [r["content"] for r in rows] == [m["content"] for m in expected]
+    if not partial:
+        with session(tmp_path) as engine:
+            engine.ingest(incoming + [{"role": "assistant", "content": "done"}])
+            rows = engine._store.get_session_messages("shared")
+            assert [r["content"] for r in rows] == [m["content"] for m in expected] + ["done"]
+
+
+def test_replacement_system_after_already_durable_suffix(tmp_path, monkeypatch):
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summary)
+    raw = anchor() + backlog()
+    suffix = {"role": "assistant", "content": "already sent"}
+    with session(tmp_path) as engine:
+        view = engine.compress(raw)
+        engine.ingest([*view, suffix])
+        assert engine._store.get_session_count("shared") == len(raw) + 1
+    replacement = {"role": "system", "content": "replacement"}
+    delta = {"role": "user", "content": "next"}
+    for _ in range(2):
+        with session(tmp_path) as engine:
+            engine.ingest([replacement, *view[1:], suffix, delta])
+            rows = engine._store.get_session_messages("shared")
+            expected = raw + [suffix, replacement, delta]
+            assert [r["content"] for r in rows] == [m["content"] for m in expected]
