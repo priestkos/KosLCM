@@ -93,3 +93,22 @@ def test_local_rendering_quoted_as_prompt_only_appears_once(tmp_path, monkeypatc
         view = engine._assemble_context(anchor()[0], [prompt, *backlog()[-2:]], preserve_leading_user=True)
         assert view[1] == prompt
         assert sum(m["content"].count(quoted) for m in view) == 1
+
+
+@pytest.mark.parametrize("structured", [False, True])
+@pytest.mark.parametrize("changed", [False, True])
+def test_annotated_system_requires_matching_scoped_source(tmp_path, structured, changed):
+    def system(text):
+        content = [{"type": "text", "text": text}] if structured else text
+        return {"role": "system", "content": content}
+
+    with session(tmp_path) as engine:
+        engine.ingest([system("original"), anchor()[1]])
+        message = system("different" if changed else "original")
+        message["content"] = engine._append_lcm_note_to_content(message["content"])
+    with session(tmp_path) as engine:
+        engine.ingest([message])
+        rows = engine._store.get_session_messages("shared")
+        assert len(rows) == (3 if changed else 2)
+        if changed:
+            assert "different" in rows[-1]["content"]

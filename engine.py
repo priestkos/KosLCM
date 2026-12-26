@@ -4956,10 +4956,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         role = str(msg.get("role") or "")
         content = normalize_content_value(msg.get("content")) or ""
         if role == "system":
-            return (
-                "[Note: This conversation uses Lossless Context Management (LCM)." in content
-                and "Earlier turns have been compacted into hierarchical summaries below." in content
-            )
+            if "[Note: This conversation uses Lossless Context Management (LCM)." not in content:
+                return False
+            # Older hosts carried only this short marker, even without a
+            # stored system row. Current notes must match their raw source.
+            legacy = ("[Note: This conversation uses Lossless Context Management (LCM). "
+                      "Earlier turns have been compacted into hierarchical summaries below.]")
+            if content == legacy or content.endswith("\n\n" + legacy):
+                return True
+            return self._system_before_lcm_note(msg) is not None
         if role == "assistant" and msg.get("tool_calls"):
             # An assembled summary can share a turn with a real call.
             return False

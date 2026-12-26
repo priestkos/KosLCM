@@ -882,6 +882,17 @@ class ReconcileMixin:
             return False
         return stored_head[: len(incoming_identities)] == incoming_identities
 
+    def _system_before_lcm_note(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        if message.get("role") != "system":
+            return None
+        value = message.get("content")
+        note = self._append_lcm_note_to_content("")
+        if isinstance(value, list) and value[-1:] == self._append_lcm_note_to_content([]):
+            return {**message, "content": value[:-1]}
+        if isinstance(value, str) and value.endswith(note):
+            return {**message, "content": value.removesuffix(note)}
+        return None
+
     def _reconcile_ingest_cursor_from_store(self, messages: List[Dict[str, Any]]) -> int:
         """Infer the in-memory cursor for an existing session after process restart."""
         if not self._session_id or not messages:
@@ -925,6 +936,18 @@ class ReconcileMixin:
         proof = self._retained_view(messages)
         if proof is not None:
             return self._retained_cursor(messages, proof, session_count)
+
+        # The note alone is not evidence that the host system message is old.
+        # Check once here, not on every candidate in the tail matcher.
+        original = self._system_before_lcm_note(messages[0])
+        if original is not None:
+            head = self._store.replay_rows(self._session_id, self._conversation_id, limit=1)
+            if not head or self._message_replay_identity(head[0], stored_row=True) != self._message_replay_identity(original):
+                self._record_ingest_reconciliation(
+                    action="persisted batch", reason="unverified annotated system", cursor=0,
+                    incoming=len(messages), session_count=session_count, stored_tail_count=0,
+                )
+                return 0
 
         tail_limit = min(max(len(messages) * 4, 64), session_count)
         stored_rows = self._store.replay_rows(self._session_id, self._conversation_id,
