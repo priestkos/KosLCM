@@ -114,9 +114,21 @@ class ReconcileMixin:
                         or self._view_digest(messages[1:count]) != proof.get("body")):
                     return None
                 proof = {**proof, "changed_system": True}
-            rows = [self._store.get(proof[k]) for k in ("prompt", "end")]
-            if not all(rows) or self._view_digest(rows) != proof["boundary"]:
-                return None
+            rows = []
+            for key in ("prompt", "end"):
+                scoped = self._store.replay_rows(self._session_id, self._conversation_id,
+                                                 after=proof[key] - 1, limit=1)
+                if not scoped or scoped[0]["store_id"] != proof[key]:
+                    return None
+                rows.append(scoped[0])
+            if self._view_digest(rows) != proof["boundary"]:
+                # replay_rows admits blank legacy rows only in an unambiguous
+                # session. Rebind only that field; the entire row must match.
+                if not self._conversation_id or any(row.get("conversation_id") for row in rows):
+                    return None
+                rebound = [{**row, "conversation_id": self._conversation_id} for row in rows]
+                if self._view_digest(rebound) != proof["boundary"]:
+                    return None
             return proof
         except (sqlite3.Error, KeyError, TypeError, ValueError, OverflowError):
             logger.debug("LCM could not verify retained view", exc_info=True)

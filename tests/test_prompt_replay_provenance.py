@@ -153,3 +153,26 @@ def test_replacement_system_after_already_durable_suffix(tmp_path, monkeypatch):
             rows = engine._store.get_session_messages("shared")
             expected = raw + [suffix, replacement, delta]
             assert [r["content"] for r in rows] == [m["content"] for m in expected]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_legacy_rebind_requires_unambiguous_scope(tmp_path, monkeypatch, shared):
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summary)
+    with session(tmp_path) as engine:
+        view = engine.compress(anchor() + backlog())
+        receipt = engine._retained_view(view)
+        assert receipt and receipt["frontier"] > receipt["prompt"]
+        engine._store._conn.execute("UPDATE messages SET conversation_id = '' WHERE session_id = 'shared'")
+        engine._store._conn.commit()
+        if shared:
+            engine._store.append_batch("shared", anchor(), conversation_id="other")
+    with session(tmp_path) as engine:
+        if shared:
+            assert engine._retained_view(view) is None
+            return
+        engine.compress([*view, {"role": "user", "content": "next task"}, *backlog()[:2]])
+        node = engine._dag.get_session_nodes("shared")[-1]
+        assert receipt["prompt"] in node.source_ids
+        assert engine._last_compacted_store_id >= receipt["frontier"]
+        rows = engine._store.get_session_messages("shared")
+        assert sum(r["content"] == "inspect" for r in rows) == 1
