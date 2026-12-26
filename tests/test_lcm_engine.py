@@ -22452,18 +22452,25 @@ class TestEngineTools:
             "UPDATE messages SET timestamp = ? WHERE store_id = ?",
             (5000.0, best_id),
         )
-        first_repeated_id = None
+        repeated_ids = []
         for idx in range(600):
             store_id = engine._store.append(
                 "test-session",
                 {"role": "assistant", "content": f"foo/bar baz foo foo foo foo low assistant {idx}"},
             )
-            if first_repeated_id is None:
-                first_repeated_id = store_id
+            repeated_ids.append(store_id)
             engine._store._conn.execute(
                 "UPDATE messages SET timestamp = ? WHERE store_id = ?",
                 (5000.0, store_id),
             )
+        # A still newer, lower-ranked row must not win on store_id alone.
+        newest_id = engine._store.append(
+            "test-session",
+            {"role": "assistant", "content": "foo/bar baz direct assistant"},
+        )
+        engine._store._conn.execute(
+            "UPDATE messages SET timestamp = ? WHERE store_id = ?", (5000.0, newest_id)
+        )
         engine._store._conn.commit()
         monkeypatch.setattr(
             engine._store,
@@ -22480,8 +22487,9 @@ class TestEngineTools:
         assert len(result["results"]) == 1
         assert result["results"][0]["role"] == "assistant"
         # #168: compound punctuation is sanitized to terms and stays on FTS.
-        assert result["results"][0]["store_id"] == first_repeated_id
-        assert "low assistant 0" in result["results"][0]["snippet"]
+        # Equal timestamp, role and BM25 rank break on descending store_id.
+        assert result["results"][0]["store_id"] == repeated_ids[-1]
+        assert "low assistant 599" in result["results"][0]["snippet"]
 
     def test_handle_grep_like_fallback_recency_extends_tied_cap_for_json_penalty(self, engine):
         best_id = engine._store.append(
