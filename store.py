@@ -990,6 +990,26 @@ class MessageStore:
         rows = list(reversed(prior)) + list(following)
         return [self._row_to_dict(row) for row in rows]
 
+    def replay_rows(self, session_id: str, conversation_id: str, *, limit: int,
+                    newest: bool = False, prompts: bool = False, after: int = 0) -> list[dict[str, Any]]:
+        """Bound replay evidence to one chat. Legacy rows are a fallback, never a union."""
+        where = ["session_id = ?", "store_id > ?"]
+        args = [session_id, after]
+        if conversation_id:
+            where.append("""(conversation_id = ? OR (
+                TRIM(COALESCE(conversation_id, '')) = '' AND NOT EXISTS (
+                    SELECT 1 FROM messages WHERE session_id = ? AND conversation_id = ?
+                )))""")
+            args.extend([conversation_id, session_id, conversation_id])
+        if prompts:
+            where.append("role = 'user' AND TRIM(COALESCE(content, '')) <> ''")
+        order = "DESC" if newest else "ASC"
+        rows = self._conn.execute(
+            f"SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages WHERE {' AND '.join(where)} "
+            f"ORDER BY store_id {order} LIMIT ?", [*args, limit],
+        ).fetchall()
+        return [self._row_to_dict(row) for row in (reversed(rows) if newest else rows)]
+
     def get_session_messages(self, session_id: str,
                              limit: int = 10000) -> List[Dict[str, Any]]:
         """Get all messages for a session, ordered by store_id."""

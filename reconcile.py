@@ -18,7 +18,9 @@ avoid an import cycle (staticmethod resolution is identical).
 
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -53,6 +55,73 @@ _PRESERVED_OBJECTIVE_CONTEXT_PREFIX = "[Current user objective preserved from co
 
 
 class ReconcileMixin:
+    @staticmethod
+    def _view_digest(messages: list[dict[str, Any]]) -> str:
+        encoded = json.dumps(messages, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(encoded.encode("ascii")).hexdigest()
+
+    def _remember_assembled_active_context(self, messages, *, splice: int = 0) -> None:
+        """One scoped witness, not a transcript or a text-based dedupe key."""
+        try:
+            prompts = self._prompt_rows()
+            if (len(prompts) != 1 or len(messages) < 2
+                    or self._message_replay_identity(prompts[0], stored_row=True)
+                    != self._message_replay_identity(messages[1])):
+                return
+            last = self._store.replay_rows(self._session_id, self._conversation_id, limit=1, newest=True)[0]
+            if last.get("conversation_id") not in (self._conversation_id, "", None):
+                return
+            receipt = {"session": self._session_id, "frontier": self._last_compacted_store_id,
+                       "count": len(messages), "view": self._view_digest(messages), "splice": splice,
+                       "prompt": prompts[0]["store_id"], "end": last["store_id"],
+                       "boundary": self._view_digest([prompts[0], last])}
+            self._store.write_metadata_json([f"retained_view_v1:{self._conversation_id}"],
+                                            json.dumps(receipt), skip_unchanged=True)
+        except (sqlite3.Error, IndexError, TypeError, ValueError):
+            logger.debug("LCM could not save retained view", exc_info=True)
+
+    def _retained_view(self, messages):
+        if (len(messages) < 2 or messages[0].get("role") != "system"
+                or messages[1].get("role") != "user"):
+            return None
+        try:
+            proof = self._store.read_metadata_json(f"retained_view_v1:{self._conversation_id}")
+            if (not isinstance(proof, dict) or proof.get("session") != self._session_id
+                    or proof.get("frontier") != self._last_compacted_store_id):
+                return None
+            if any(type(proof[k]) is not int for k in ("count", "splice", "prompt", "end")):
+                return None
+            count = proof["count"]
+            if not 2 <= count <= len(messages) or self._view_digest(messages[:count]) != proof["view"]:
+                return None
+            rows = [self._store.get(proof[k]) for k in ("prompt", "end")]
+            if not all(rows) or self._view_digest(rows) != proof["boundary"]:
+                return None
+            return proof
+        except (sqlite3.Error, KeyError, TypeError, ValueError, OverflowError):
+            logger.debug("LCM could not verify retained view", exc_info=True)
+            return None
+
+    def _retained_cursor(self, messages, proof, session_count: int) -> int:
+        # Only rows written *after* assembly can pay for a replayed suffix.
+        # A new turn equal to the old tail is still a new occurrence.
+        count = cursor = proof["count"]
+        rows = self._store.replay_rows(
+            self._session_id, self._conversation_id, after=proof["end"], limit=len(messages) - count,
+        )
+        for row, msg in zip(rows, messages[count:]):
+            if (row.get("conversation_id") != self._conversation_id
+                    or self._message_replay_identity(row, stored_row=True) != self._message_replay_identity(msg)):
+                break
+            cursor += 1
+        reason = "replayed durable assembled active context"
+        if cursor > count:
+            reason += " and stored suffix"
+        self._record_ingest_reconciliation(action="advanced cursor", reason=reason, cursor=cursor,
+                                           incoming=len(messages), session_count=session_count,
+                                           stored_tail_count=len(rows))
+        return cursor
+
     @staticmethod
     def _canonicalize_tool_call_identity_value(value: Any) -> Any:
         if isinstance(value, dict):
@@ -841,8 +910,13 @@ class ReconcileMixin:
                     return cursor
             return 0
 
+        proof = self._retained_view(messages)
+        if proof is not None:
+            return self._retained_cursor(messages, proof, session_count)
+
         tail_limit = min(max(len(messages) * 4, 64), session_count)
-        stored_rows = self._store.get_session_tail(self._session_id, limit=tail_limit)
+        stored_rows = self._store.replay_rows(self._session_id, self._conversation_id,
+                                              limit=tail_limit, newest=True)
         if not stored_rows:
             return 0
         stored_tail_rows = [
@@ -889,10 +963,7 @@ class ReconcileMixin:
             return cursor
 
         incoming_identities = self._effective_replay_identities(messages)
-        stored_head_rows = self._store.get_session_messages(
-            self._session_id,
-            limit=tail_limit,
-        )
+        stored_head_rows = self._store.replay_rows(self._session_id, self._conversation_id, limit=tail_limit)
         stored_head = [self._message_replay_identity(row, stored_row=True) for row in stored_head_rows]
         # Stale-snapshot proof uses the raw durable prefix.  Ignore-message
         # filters may suppress noisy rows for tail reconciliation, but filtered
@@ -966,10 +1037,8 @@ class ReconcileMixin:
         candidates: list[Dict[str, Any]] = []
         next_candidate_after = self._last_compacted_store_id
         while True:
-            page = self._store.get_session_messages_after(
-                self._session_id,
-                after_store_id=next_candidate_after,
-            )
+            page = self._store.replay_rows(self._session_id, self._conversation_id,
+                                           after=next_candidate_after, limit=10000)
             if not page:
                 break
             candidates.extend(page)

@@ -2431,18 +2431,45 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 return selected, boundary
             load_limit = min(total_count, max(load_limit + 1, load_limit * 2))
 
-    @staticmethod
-    def _leading_anchor_count(messages: List[Dict[str, Any]]) -> int:
-        """Return the number of non-compactable leading messages.
+    def _prompt_rows(self) -> list[dict[str, Any]]:
+        """Newest two prompt occurrences distinguish a sole prompt from a stale view."""
+        if not self._session_id:
+            return []
+        return self._store.replay_rows(self._session_id, self._conversation_id, limit=2,
+                                       newest=True, prompts=True)
 
-        Only the system prompt is a safe permanent anchor. Hermes gateway
-        sessions can begin with a user message when core passes conversation
-        history without a system prompt; preserving that first user turn as raw
-        active context lets stale requests look current after later compaction.
-        """
-        if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+    def _prompt_candidate(self, msg: dict[str, Any], *, witnessed: bool = False) -> bool:
+        if msg.get("role") != "user" or msg.get("_compressed_summary"):
+            return False
+        text = text_content_for_pattern_matching(msg.get("content")) or ""
+        if (not text.strip() or self._matches_ignore_message_patterns(msg)
+                or self._mapped_stored_row_matches_ignore_message_patterns(msg)
+                or self._is_volatile_ignored_quarantine_placeholder(msg, text)
+                or self._is_ignored_active_replay_placeholder(msg, text)):
+            return False
+        # Literal requests may quote generated wrappers. Require a durable
+        # occurrence, not just summary-shaped text, to retain such a prompt.
+        return witnessed or not (self._is_context_summary_content(text)
+                                 or self._is_replayed_context_scaffold_message(msg)
+                                 or self._is_preserved_todo_context_message(msg))
+
+    def _leading_anchor_count(self, messages: List[Dict[str, Any]]) -> int:
+        """Never promote a gateway's first turn or a superseded request."""
+        if not messages or messages[0].get("role") != "system":
+            return 0
+        if len(messages) < 2 or messages[1].get("role") != "user":
             return 1
-        return 0
+        if any(self._prompt_candidate(msg) for msg in messages[2:]):
+            return 1
+        try:
+            rows = self._prompt_rows()
+        except sqlite3.Error:
+            logger.debug("Cannot verify sole prompt", exc_info=True)
+            return 1
+        if len(rows) > 1 or (rows and self._message_replay_identity(rows[0], stored_row=True)
+                             != self._message_replay_identity(messages[1])):
+            return 1
+        return 2 if self._prompt_candidate(messages[1], witnessed=bool(rows)) else 1
 
     def _raw_backlog_tokens(self, messages: List[Dict[str, Any]]) -> int:
         backlog = self._raw_backlog_messages(messages)
@@ -6907,9 +6934,20 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 return None
             if message.get("role") != "user":
                 continue
+            if message.get("_compressed_summary"):
+                return None
             if self._is_preserved_todo_context_message(message):
                 continue
             if any(message == selected for selected in selected_tail_messages):
+                return None
+            # A shortened history can omit the later turn that disqualified
+            # the raw anchor. Do not reintroduce it through the objective block.
+            try:
+                rows = self._prompt_rows()
+            except sqlite3.Error:
+                return None
+            if (len(rows) > 1 and self._message_replay_identity(message)
+                    != self._message_replay_identity(rows[-1], stored_row=True)):
                 return None
             return self._build_preserved_objective_summary_part(message)
         return None
@@ -7058,6 +7096,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         assembly_cap_override: Optional[int] = None,
         include_lcm_note: bool = True,
         *,
+        preserve_leading_user: bool = False,
         _save_assembly: _SaveAssembly | None = None,
     ) -> List[Dict[str, Any]]:
         """Build the active context from DAG summaries + fresh tail.
@@ -7083,6 +7122,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     leading_msg.get("content", "")
                 )
             result.append(leading_msg)
+        if preserve_leading_user and tail_messages:
+            result.append(tail_messages[0].copy())
+            tail_messages = tail_messages[1:]
 
         assembly_cap = (
             assembly_cap_override
@@ -7101,7 +7143,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         anchor_part: Optional[str] = None
         summary_budget = None
         if assembly_cap is not None:
-            used = count_message_tokens(leading_msg) if leading_msg is not None else 0
+            used = count_messages_tokens(result)
             kept_tail_reversed: list[Dict[str, Any]] = []
             tail_token_total = 0
             tail_for_selection = self._sanitize_active_context_messages(
@@ -7170,6 +7212,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     if _save_assembly is not None:
                         nodes_by_part[summary_parts[-1]] = node
 
+        summary_message = None
         if summary_parts:
             selected_parts = summary_parts
             if summary_budget is not None:
@@ -7184,7 +7227,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     selected_parts.append(part)
             if selected_parts:
                 combined = "\n\n---\n\n".join(selected_parts)
-                summary_message: Dict[str, Any] = {"role": summary_role, "content": combined}
+                summary_message = {"role": summary_role, "content": combined}
                 if summary_role == "user":
                     # Hermes persists this flag across resume. Its live-history repair can then
                     # keep the next human turn separate from this generated user-role carrier.
@@ -7239,6 +7282,23 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     trimmed_result.append(trimmed)
             result = self._sanitize_active_context_messages(trimmed_result)
 
+        if preserve_leading_user and len(result) >= 2:
+            # Keep a single assistant turn at the summary/tool boundary. Record
+            # the splice only for this exact view so user quotations stay literal.
+            splice = 0
+            if (len(result) >= 4 and summary_parts and result[2].get("role") == "assistant"
+                    and result[2] is summary_message and result[3].get("role") == "assistant"):
+                tail = result[3].copy()
+                content = tail.get("content")
+                if isinstance(content, list):
+                    tail["content"] = [{"type": "text", "text": combined}, *content]
+                    splice = 1
+                else:
+                    prefix = combined + "\n\n---\n\n" if content else combined
+                    tail["content"] = prefix + (content or "")
+                    splice = len(prefix)
+                result[2:4] = [tail]
+            self._remember_assembled_active_context(result, splice=splice)
         return result
 
     def _is_budget_droppable_tail_message(self, message: Dict[str, Any]) -> bool:
@@ -7386,20 +7446,27 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         system_msg: Optional[Dict[str, Any]],
         tail_messages: List[Dict[str, Any]],
         assembly_cap_override: Optional[int] = None,
+        *,
+        preserve_leading_user: bool = False,
     ) -> List[Dict[str, Any]]:
-        if tail_messages:
-            first = tail_messages[0]
+        index = int(preserve_leading_user)
+        if len(tail_messages) > index:
+            first = tail_messages[index]
             content = first.get("content") or ""
             role = first.get("role") or ""
             if role == "assistant" and self._looks_like_active_summary_blob(content):
                 candidate = self._assemble_context(
                     system_msg,
-                    tail_messages[1:],
+                    tail_messages[:index] + tail_messages[index + 1:],
                     assembly_cap_override=assembly_cap_override,
                     include_lcm_note=False,
+                    preserve_leading_user=preserve_leading_user,
                 )
                 if any(
-                    (msg.get("content") or "") == content
+                    (visible := msg.get("content")) == content
+                    or (isinstance(visible, str) and visible.startswith(content + "\n\n---\n\n"))
+                    or (isinstance(visible, list) and visible and isinstance(visible[0], dict)
+                        and visible[0].get("text") == content)
                     for msg in (candidate[1:] if system_msg is not None else candidate)
                 ):
                     return candidate
@@ -7409,6 +7476,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             tail_messages,
             assembly_cap_override=assembly_cap_override,
             include_lcm_note=False,
+            preserve_leading_user=preserve_leading_user,
         )
         minimum_candidate_len = 1 if system_msg is not None else 0
         if len(candidate) == minimum_candidate_len and tail_messages:

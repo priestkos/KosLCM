@@ -20514,6 +20514,7 @@ class TestDeferredMaintenanceDebt:
         include_lcm_note=True,
         *,
         _save_assembly=None,
+        preserve_leading_user=False,
     ):
         # Isolate debt behavior without claiming save provenance for this projection.
         return [system_msg, *tail_messages]
@@ -21047,7 +21048,7 @@ class TestAssemblyGuardrails:
 
         result = instance.compress(messages, current_tokens=90)
 
-        assert result == [messages[0], messages[-1]]
+        assert result == messages[:2]  # Keep the sole request, not an assistant-only tail.
         assert instance.compression_count == 1
         assert instance._ingest_cursor == len(result)
         assert not instance.get_status()["overflow_recovery_failed"]
@@ -21084,7 +21085,7 @@ class TestAssemblyGuardrails:
 
         result = instance.compress(messages, current_tokens=100)
 
-        assert result == [messages[0], messages[-1]]
+        assert result == messages[:2]  # Keep the sole request, not an assistant-only tail.
         assert lcm_engine_module.count_messages_tokens(result) < 70
 
     def test_forced_overflow_recovery_does_not_duplicate_existing_summary_message(self, tmp_path, monkeypatch):
