@@ -65,6 +65,32 @@ class TestSingleUserPromptAnchor:
     def _mock_summary(**_kwargs):
         return "Earlier tool work.\nExpand for details about: tool chain", 1
 
+    def test_retained_splice_excluded_from_pressure(self, engine, monkeypatch):
+        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", self._mock_summary)
+        engine._config.fresh_tail_count = 4
+        engine._config.leaf_chunk_tokens = 1
+        view = engine.compress([
+            {"role": "system", "content": "host"},
+            {"role": "user", "content": "only request"},
+            *self._tool_chain(),
+        ])
+        splice = engine._retained_view(view)["splice"]
+        original = view[2]["content"]
+        assert splice > 0 and "Earlier tool work" in original[:splice]
+        observed = []
+        fresh_tail = engine._fresh_tail_start
+
+        def capture(messages):
+            if len(messages) >= 3 and messages[2].get("tool_calls") == view[2]["tool_calls"]:
+                observed.append(messages[2]["content"])
+            return fresh_tail(messages)
+
+        monkeypatch.setattr(engine, "_fresh_tail_start", capture)
+        engine.compress(view)
+        assert observed and observed[0] == original[splice:]
+        assert view[2]["content"] == original
+
+
     def test_normal_compaction_keeps_only_real_user_as_stable_raw_prefix(
         self,
         tmp_path,

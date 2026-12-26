@@ -526,6 +526,7 @@ class CompactionMixin:
             return sanitized_messages
         retained = self._retained_view(working_messages)
         assembled_input = working_messages
+        pressure_messages = messages if len(messages) == len(working_messages) else working_messages
         former_prompt = None
         if retained:
             former_prompt = working_messages[1]
@@ -538,8 +539,10 @@ class CompactionMixin:
                 if isinstance(content, (str, list)) and splice <= len(content):
                     working_messages = list(working_messages)
                     working_messages[2] = {**assistant, "content": content[splice:] or None}
+                    # Preserve raw pressure for other turns, but never count the generated prefix.
+                    pressure_messages = list(pressure_messages)
+                    pressure_messages[2] = working_messages[2]
         anchor_source_messages = list(working_messages)
-        pressure_messages = messages if len(messages) == len(working_messages) else working_messages
         leaf_compacted_this_turn = False
         dropped_replayed_scaffold_messages = False
         leaf_passes = 0
