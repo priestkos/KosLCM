@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import heapq
 import json
+from array import array
 import logging
 import re
 import sqlite3
@@ -81,7 +83,10 @@ from .retrieval_core import (
     run_knn,
 )
 from .rollup_store import RollupStore
-from .search_query import AGE_DECAY_RATE, normalize_search_sort
+from .search_query import (
+    AGE_DECAY_RATE, normalize_search_sort, requires_like_fallback,
+    sanitize_fts5_query, sanitize_like_query,
+)
 from .session_patterns import build_session_match_keys, compile_session_pattern
 from .sqlite_util import _sqlite_savepoint
 from .store import build_message_fts_spec
@@ -3769,6 +3774,49 @@ class _LcmRecallSelectionLedger:
         return True
 
 
+def _recall_match_span(content: str, query: str, expired) -> tuple[int, int] | None:
+    """Find a complete conjunction in one preview, in stored character coordinates."""
+    safe = sanitize_fts5_query(query)
+    if requires_like_fallback(query, safe):
+        safe = sanitize_like_query(query)
+    terms = dict.fromkeys(part.strip('"').casefold() for part in re.findall(r'"[^"]+"|[^"\s]+', safe))
+    if not terms or "" in terms:
+        return None
+    folded = content.casefold()
+    offsets = range(len(content))
+    if len(folded) != len(content):
+        # Only expanding folds (e.g. ß) need a non-identity character map.
+        offsets = array("I")
+        for index, char in enumerate(content):
+            if index % 4096 == 0 and expired():
+                return None
+            offsets.extend([index] * len(char.casefold()))
+
+    # Advance the earliest occurrence until the latest end fits. Never
+    # materialize every occurrence of a common term in a long message.
+    heap = []
+    end = 0
+    for term in terms:
+        if expired():
+            return None
+        pos = folded.find(term)
+        if pos < 0:
+            return None
+        heapq.heappush(heap, (pos, term))
+        end = max(end, offsets[pos + len(term) - 1] + 1)
+    while not expired():
+        pos, term = heapq.heappop(heap)
+        start = offsets[pos]
+        if end - start <= _LCM_RECALL_SNIPPET_CHARS:
+            return start, end
+        pos = folded.find(term, max(pos + 1, end - _LCM_RECALL_SNIPPET_CHARS))
+        if pos < 0:
+            break
+        heapq.heappush(heap, (pos, term))
+        end = max(end, offsets[pos + len(term) - 1] + 1)
+    return None
+
+
 class _LcmRecallStrictSelector:
     """Rank-ordered admission that VERIFIES a candidate before it is admitted.
 
@@ -3964,6 +4012,15 @@ class _LcmRecallStrictSelector:
                     or hit.get("content_offset") != start
                     or hit.get("snippet") != row["content"][start:min(end, start + _LCM_RECALL_SNIPPET_CHARS)]):
                 return False
+        elif entry.get("_lexical_query"):
+            match = _recall_match_span(row["content"], entry["_lexical_query"], self._expired)
+            if self.timed_out or (match is None and entry["_fts_only"]):
+                return False
+            entry["_match"] = match
+            if match is not None:
+                offset = match[0] if match[1] > _LCM_RECALL_SNIPPET_CHARS else 0
+                hit["content_offset"] = offset
+                hit["snippet"] = row["content"][offset:offset + _LCM_RECALL_SNIPPET_CHARS]
         if hydratable:
             # Hydration cuts the delivered window out of this very row.
             return True
@@ -4203,6 +4260,8 @@ def _lcm_recall_answer_ready_content(
             match_end = match_start + min(
                 max(1, len(query)), _LCM_RECALL_SNIPPET_CHARS
             )
+        if entry.get("_match"):
+            match_start, match_end = entry["_match"]
         window = _lcm_recall_content_window(
             content,
             match_start=match_start,
@@ -5028,6 +5087,10 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             else _LCM_RECALL_ANSWER_READY_EXPANDED_HIT_LIMIT
         )
         if reference_strict:
+            for entry in ordered:
+                # A vector source need not share literal terms with the query.
+                entry["_lexical_query"] = query
+                entry["_fts_only"] = set(entry["ranks"]) == {fts_arm_index}
             strict_selector = _LcmRecallStrictSelector(
                 ordered,
                 engine=engine,
@@ -5192,11 +5255,20 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             item["content_offset"], item["content_returned_chars"] = span
             if hydrated is not None:
                 item["snippet"] = hydrated["content"][:_LCM_RECALL_SNIPPET_CHARS]
-            item["expand_hint"] = _lcm_recall_excerpt_expand_hint(item)
+            # Expanded content retains its surrounding context and exact_ref.
+            # A late match gets a separate, verbatim preview and expand handle.
+            preview_offset = span[0]
+            if entry.get("_match"):
+                preview_offset = hit["content_offset"]
+                item["snippet"] = hit["snippet"]
+                item["snippet_offset"] = preview_offset
+            item["expand_hint"] = _lcm_recall_excerpt_expand_hint(
+                {**item, "content_offset": preview_offset}
+            )
             if "source_node_id" in hit:
                 item["source_node_id"] = hit["source_node_id"]
             item["citation"] = {
-                "tool": "lcm_expand", "store_id": item["store_id"], "content_offset": span[0],
+                "tool": "lcm_expand", "store_id": item["store_id"], "content_offset": preview_offset,
             }
         item_chars = len(json.dumps(item, ensure_ascii=False))
         if hits_out and response_chars + item_chars > _LCM_RECALL_RESPONSE_CHAR_CAP:

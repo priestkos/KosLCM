@@ -1251,6 +1251,191 @@ def test_strict_hydration_discards_overdue_batch(recall_engine, monkeypatch):
     assert "citation hydration timed out" in payload["degraded_reason"]
 
 
+def test_answer_ready_implicit_and_backfills_when_terms_do_not_fit_one_window(
+    recall_engine, monkeypatch
+):
+    recall_engine._config.embeddings_enabled = False
+    fallback_id = recall_engine._store.append(
+        "session-fallback",
+        {"role": "assistant", "content": "alpha omega verified fallback"},
+    )
+    incomplete_id = recall_engine._store.append(
+        "session-incomplete",
+        {"role": "assistant", "content": "alpha" + (" " * 400) + "omega"},
+    )
+
+    payload = _recall(
+        recall_engine,
+        monkeypatch,
+        query="alpha omega",
+        include="verbatim",
+        detail="answer_ready",
+        limit=1,
+    )
+
+    assert payload["hits"][0]["store_id"] == fallback_id
+    assert payload["hits"][0]["store_id"] != incomplete_id
+    assert "alpha" in payload["hits"][0]["snippet"]
+    assert "omega" in payload["hits"][0]["snippet"]
+    assert payload["provenance"]["answer_ready"]["unreferenced_dropped_count"] == 1
+
+
+def test_answer_ready_quoted_phrase_and_term_must_fit_one_window(
+    recall_engine, monkeypatch
+):
+    recall_engine._config.embeddings_enabled = False
+    fallback_id = recall_engine._store.append(
+        "session-fallback",
+        {"role": "assistant", "content": "alpha beta omega verified fallback"},
+    )
+    incomplete_id = recall_engine._store.append(
+        "session-incomplete",
+        {"role": "assistant", "content": "alpha beta" + (" " * 400) + "omega"},
+    )
+
+    payload = _recall(
+        recall_engine,
+        monkeypatch,
+        query='"alpha beta" omega',
+        include="verbatim",
+        detail="answer_ready",
+        limit=1,
+    )
+
+    assert payload["hits"][0]["store_id"] == fallback_id
+    assert payload["hits"][0]["store_id"] != incomplete_id
+    assert "alpha beta" in payload["hits"][0]["snippet"]
+    assert "omega" in payload["hits"][0]["snippet"]
+    assert payload["provenance"]["answer_ready"]["unreferenced_dropped_count"] == 1
+
+
+def test_answer_ready_emoji_sequence_uses_original_late_character_offset(
+    recall_engine, monkeypatch
+):
+    recall_engine._config.embeddings_enabled = False
+    prefix = "Straße " + ("🙂" * 320)
+    query = "👩‍💻"
+    content = prefix + query + " durable note"
+    store_id = recall_engine._store.append(
+        "session-emoji",
+        {"role": "user", "content": content},
+    )
+
+    payload = _recall(
+        recall_engine,
+        monkeypatch,
+        query=query,
+        include="verbatim",
+        detail="answer_ready",
+        limit=1,
+    )
+
+    hit = payload["hits"][0]
+    expected_offset = content.index(query)
+    assert expected_offset > 300
+    assert hit["store_id"] == store_id
+    assert hit["citation"]["content_offset"] == expected_offset
+    assert hit["snippet"].startswith(query)
+    assert content[expected_offset:expected_offset + len(hit["snippet"])] == hit["snippet"]
+
+
+def test_answer_ready_emoji_sequence_requires_verified_exact_match(
+    recall_engine, monkeypatch
+):
+    recall_engine._config.embeddings_enabled = False
+    store_id = recall_engine._store.append(
+        "session-emoji",
+        {"role": "user", "content": "durable 👩 note without the joined sequence"},
+    )
+    monkeypatch.setattr(
+        lcm_tools,
+        "_lcm_recall_fts_arm",
+        lambda *_a, **_k: ([{
+            "kind": "message_excerpt",
+            "store_id": store_id,
+            "session_id": "session-emoji",
+            "snippet": "forged 👩‍💻 preview",
+            "timestamp": 1.0,
+        }], None),
+    )
+
+    payload = _recall(
+        recall_engine,
+        monkeypatch,
+        query="👩‍💻",
+        include="verbatim",
+        detail="answer_ready",
+        limit=1,
+    )
+
+    assert payload["hits"] == []
+    assert payload["provenance"]["answer_ready"]["unreferenced_dropped_count"] == 1
+
+
+def test_answer_ready_omits_unverified_fts_match_and_backfills(
+    recall_engine, monkeypatch
+):
+    recall_engine._config.embeddings_enabled = False
+    unrelated_id = recall_engine._store.append(
+        "session-unrelated",
+        {"role": "assistant", "content": "weather forecast only"},
+    )
+    fallback_id = recall_engine._store.append(
+        "session-fallback",
+        {"role": "assistant", "content": "cobalt orchid verified fallback"},
+    )
+    monkeypatch.setattr(
+        lcm_tools,
+        "_lcm_recall_fts_arm",
+        lambda *_a, **_k: ([
+            {
+                "kind": "message_excerpt",
+                "store_id": unrelated_id,
+                "session_id": "session-unrelated",
+                "snippet": "forged cobalt orchid preview",
+                "timestamp": 2.0,
+            },
+            {
+                "kind": "message_excerpt",
+                "store_id": fallback_id,
+                "session_id": "session-fallback",
+                "snippet": "cobalt orchid verified fallback",
+                "timestamp": 1.0,
+            },
+        ], None),
+    )
+
+    payload = _recall(
+        recall_engine,
+        monkeypatch,
+        query="cobalt orchid",
+        include="verbatim",
+        detail="answer_ready",
+        limit=1,
+    )
+
+    assert payload["hits"][0]["store_id"] == fallback_id
+    assert payload["provenance"]["answer_ready"]["unreferenced_dropped_count"] == 1
+
+
+@pytest.mark.parametrize("prefix", ["x" * 299, "x" * 294, "Straße " + "🙂" * 320, "alpha " + "x" * 400])
+def test_strict_fts_cites_complete_late_conjunction(recall_engine, monkeypatch, prefix):
+    recall_engine._config.embeddings_enabled = False
+    fact = "alpha beta launch code is seven"
+    content = prefix + fact
+    sid = recall_engine._store.append("source", {"role": "user", "content": content})
+    hit = _message_entry(sid, session_id="source", snippet="untrusted preview")["hit"]
+    monkeypatch.setattr(lcm_tools, "_lcm_recall_fts_arm", lambda *a, **kw: ([hit], None))
+    payload = _recall(recall_engine, monkeypatch, query="ALPHA BETA launch code", detail="answer_ready")
+    result = payload["hits"][0]
+    offset = len(prefix)
+    assert result["snippet"] == fact
+    assert result["citation"]["content_offset"] == offset
+    assert result["expand_hint"] == f"lcm_expand(store_id={sid}, content_offset={offset})"
+    start = result["content_offset"]
+    assert content[start:start + len(result["content"])] == result["content"]
+
+
 def test_recall_store_failure_is_not_an_empty_success(recall_engine, monkeypatch):
     recall_engine._config.embeddings_enabled = False
 
