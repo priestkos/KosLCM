@@ -1565,6 +1565,16 @@ def _summary_entry(node_id, *, session_id="session-s", store_id=None):
     return {"hit": hit}
 
 
+@pytest.mark.parametrize("bad_id", ["not-an-integer", True, 1.5, 2**63, "9" * 5000], ids=["text", "bool", "float", "overflow", "long"])
+def test_invalid_recall_id_cannot_break_prefetch_or_claim_a_slot(bad_id):
+    entries = [_message_entry(2), _message_entry(bad_id), _message_entry(3)]
+    selected, _, rejected = lcm_tools._lcm_recall_citable_entries(
+        entries, limit=2, per_session_limit=2, expanded_limit=2, engine=_stub_engine([1, 2, 3]),
+    )
+    assert [entry["hit"]["store_id"] for entry in selected] == [2, 3]
+    assert rejected == 1
+
+
 def test_reference_strict_backfills_past_every_uncitable_candidate_shape():
     """The three uncitable shapes lose their slot to the next citable hit.
 

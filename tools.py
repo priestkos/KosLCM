@@ -3546,6 +3546,13 @@ def _lcm_recall_diverse_entries(
     return selected, dropped
 
 
+def _valid_recall_store_id(value: Any) -> bool:
+    """Accept positive SQLite row IDs without truncating floats or aliasing True to row 1."""
+    if isinstance(value, str) and 0 < len(value) <= 19 and value.isascii() and value.isdecimal():
+        value = int(value)
+    return type(value) is int and 0 < value < 2**63
+
+
 def _lcm_recall_reference_shape(hit: dict[str, Any], *, hydratable: bool) -> str | None:
     """Name the delivery shape that gives this hit a truthful source reference.
 
@@ -3566,7 +3573,7 @@ def _lcm_recall_reference_shape(hit: dict[str, Any], *, hydratable: bool) -> str
     """
     if hit.get("kind") == "summary":
         return None
-    if hit.get("store_id") is None:
+    if not _valid_recall_store_id(hit.get("store_id")):
         return None
     if hydratable:
         return "content_offset"
@@ -3856,7 +3863,7 @@ class _LcmRecallStrictSelector:
             hit = self._ordered[index]["hit"]
             index += 1
             store_id = hit.get("store_id")
-            if hit.get("kind") == "summary" or store_id is None:
+            if hit.get("kind") == "summary" or not _valid_recall_store_id(store_id):
                 continue
             store_id = int(store_id)
             if store_id not in window:
@@ -3901,7 +3908,7 @@ class _LcmRecallStrictSelector:
 
     def _forget(self, store_id: Any) -> None:
         """Drop a row nothing live or still-in-play depends on."""
-        if store_id is None:
+        if not _valid_recall_store_id(store_id):
             return
         store_id = int(store_id)
         if self.ledger.holds_store(store_id):
