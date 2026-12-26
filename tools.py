@@ -1093,11 +1093,21 @@ def _query_terms_for_match_window(query: str | None) -> list[str]:
 
 
 def _content_offset_for_query_match(content: str, query: str | None) -> int:
+    terms = _query_terms_for_match_window(query)
+    if not terms and query:
+        terms = [query]
     folded = content.casefold()
-    for term in _query_terms_for_match_window(query):
+    for term in terms:
         index = folded.find(term.casefold())
         if index >= 0:
-            return index
+            if len(folded) == len(content):
+                return index
+            # Case folding can expand a character (ß -> ss). Offsets belong
+            # to the stored text, never the normalized search string.
+            for offset, char in enumerate(content):
+                index -= len(char.casefold())
+                if index < 0:
+                    return offset
     return 0
 
 
@@ -2493,6 +2503,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     has_current_session = bool(current_session_id)
     results: list[Dict[str, Any]] = []
 
+    is_recall = args.get("mode") == "recall"
+    bounded_search = False
     if content_scope in {"history", "both"}:
         try:
             msg_hits = engine._store.search(
@@ -2506,6 +2518,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 time_from=time_from,
                 time_to=time_to,
             )
+            bounded_search = getattr(msg_hits, "coverage", None) == "bounded"
             for hit in msg_hits:
                 results.append(
                     _shape_message_hit(
@@ -2516,6 +2529,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 )
         except Exception as exc:
             logger.warning("Message search failed: %s", exc)
+            if is_recall:
+                return json.dumps({"error": "message search failed"})
 
     # Summary-node search is intentionally current-session only. Cross-session
     # DAG expansion is deferred; returning summary hits without an expansion
@@ -2774,6 +2789,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         response["externalized_refs"] = externalized_refs
     if externalized_scan is not None:
         response["externalized_scan"] = externalized_scan
+    if is_recall and bounded_search:
+        response["_bounded_search"] = True
     return json.dumps(response)
 
 
@@ -4266,7 +4283,7 @@ def _lcm_recall_fts_arm(
         }
         hit["expand_hint"] = _lcm_recall_excerpt_expand_hint(hit)
         hits.append(hit)
-    return hits, None
+    return hits, ({"coverage": "bounded"} if payload.get("_bounded_search") else None)
 
 
 def _lcm_recall_scan_bounds(engine: "LCMEngine") -> dict[str, Any]:
@@ -4698,8 +4715,12 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 engine, query, candidate_limit=candidate_limit, deadline=deadline
             )
         except (_WorkerCapacityError, TimeoutError) as exc:
-            hits, fts_error = [], {"error": str(exc)}
-        if fts_error is not None:
+            hits, fts_error = [], {"error": str(exc), "timeout": isinstance(exc, TimeoutError)}
+        if fts_error and fts_error.get("coverage") == "bounded":
+            arm_hits["fts"] = hits
+            coverage["fts"] = "bounded"
+            degraded_reasons.append("full-text arm coverage bounded: LIKE fallback")
+        elif fts_error is not None:
             coverage["fts"] = "none"
             degraded_reasons.append("full-text arm unavailable")
             timed_out = timed_out or bool(fts_error.get("timeout"))

@@ -336,6 +336,12 @@ def build_message_fts_spec() -> ExternalContentFtsSpec:
     )
 
 
+class _LikeHits(list[Dict[str, Any]]):
+    """The fallback ranks a bounded candidate set, even on an empty page."""
+
+    coverage = "bounded"
+
+
 class MessageStore:
     """SQLite-backed immutable message store."""
 
@@ -1621,7 +1627,7 @@ class MessageStore:
         terms = extract_search_terms(safe_query)
         phrases = extract_quoted_phrases(safe_query)
         if not terms:
-            return []
+            return _LikeHits()
         fetch_limit = compute_search_fetch_limit(limit, terms, phrases)
 
         where: list[str] = ["content IS NOT NULL"]
@@ -1846,7 +1852,7 @@ class MessageStore:
         results.sort(key=lambda result: _fallback_result_sort_key(result, sort))
         for result in results:
             result.pop("_fallback_score", None)
-        return results[:limit]
+        return _LikeHits(results[:limit])
 
     # -- Helpers ------------------------------------------------------------
 

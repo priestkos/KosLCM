@@ -1158,6 +1158,59 @@ def test_recall_uses_recall_timeout_budget(recall_engine, monkeypatch):
     assert payload["hits"]
 
 
+def test_recall_fts_finds_oldest_matching_message_beyond_candidate_window(
+    recall_engine, monkeypatch
+):
+    recall_engine._config.embeddings_enabled = False
+    oldest = recall_engine._store.append(
+        "session-old",
+        {"role": "user", "content": "cobalt-orchid immutable recovery note"},
+    )
+    for index in range(75):
+        recall_engine._store.append(
+            f"session-new-{index}",
+            {"role": "user", "content": f"ordinary recent note {index}"},
+        )
+
+    payload = _recall(
+        recall_engine,
+        monkeypatch,
+        provider=MockProvider(),
+        query="cobalt orchid",
+        include="verbatim",
+        limit=1,
+    )
+
+    assert payload["provenance"]["coverage"]["fts"] == "ok"
+    assert payload["hits"][0]["store_id"] == oldest
+
+
+def test_recall_like_fallback_preserves_late_literal_and_reports_bound(recall_engine, monkeypatch):
+    recall_engine._config.embeddings_enabled = False
+    text = "ß" * 3100 + "🧠" + "z" * 3100
+    row_id = recall_engine._store.append("session-old", {"role": "user", "content": text})
+    payload = _recall(recall_engine, monkeypatch, query="🧠", detail="answer_ready", limit=1)
+    hit = payload["hits"][0]
+    assert hit["store_id"] == row_id
+    assert "🧠" in hit["content"]
+    assert hit["evidence_span"] == {"char_start": 3100, "char_end": 3101}
+    assert payload["provenance"]["coverage"]["fts"] == "bounded"
+    assert "LIKE fallback" in payload["degraded_reason"]
+
+
+def test_recall_store_failure_is_not_an_empty_success(recall_engine, monkeypatch):
+    recall_engine._config.embeddings_enabled = False
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("private database detail")
+
+    monkeypatch.setattr(type(recall_engine._store), "search", unavailable)
+    payload = _recall(recall_engine, monkeypatch, include="verbatim")
+    assert payload["provenance"]["coverage"]["fts"] == "none"
+    assert "full-text arm unavailable" in payload["degraded_reason"]
+    assert "private database detail" not in json.dumps(payload)
+
+
 def test_bounded_chunk_coverage_surfaces_as_degraded(recall_engine, monkeypatch):
     """SCAN-1: a chunk arm capped by recall_scan_max_rows reports a
     degraded_reasons entry naming the arm + scanned/total, instead of silently
