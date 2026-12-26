@@ -3921,6 +3921,9 @@ class _LcmRecallStrictSelector:
         row = self._row_for(hit.get("store_id"))
         if row is None or not str(row.get("content") or ""):
             return False
+        # A stale candidate must not attribute a different session's text to this hit.
+        if "session_id" in row and row["session_id"] != hit.get("session_id"):
+            return False
         if hydratable:
             # Hydration cuts the delivered window out of this very row.
             return True

@@ -1575,6 +1575,17 @@ def test_invalid_recall_id_cannot_break_prefetch_or_claim_a_slot(bad_id):
     assert rejected == 1
 
 
+def test_strict_recall_rejects_cross_session_row_before_admission(recall_engine):
+    ids = [recall_engine._store.append(s, {"role": "user", "content": "same words"})
+           for s in ("different", "wanted")]
+    entries = [_message_entry(row_id, session_id="wanted") for row_id in ids]
+    selected, _, rejected = lcm_tools._lcm_recall_citable_entries(
+        entries, limit=1, per_session_limit=1, expanded_limit=1, engine=recall_engine,
+    )
+    assert [entry["hit"]["store_id"] for entry in selected] == [ids[1]]
+    assert rejected == 1
+
+
 def test_reference_strict_backfills_past_every_uncitable_candidate_shape():
     """The three uncitable shapes lose their slot to the next citable hit.
 
