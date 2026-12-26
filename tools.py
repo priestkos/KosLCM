@@ -5,12 +5,14 @@ from __future__ import annotations
 import copy
 import heapq
 import json
-from array import array
 import logging
 import re
 import sqlite3
 import threading
 import time
+import unicodedata
+from array import array
+from bisect import bisect_left
 from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -3780,20 +3782,39 @@ class _LcmRecallSelectionLedger:
 def _recall_match_span(content: str, query: str, expired) -> tuple[int, int] | None:
     """Find a complete conjunction in one preview, in stored character coordinates."""
     safe = sanitize_fts5_query(query)
-    if requires_like_fallback(query, safe):
+    like = requires_like_fallback(query, safe)
+    if like:
         safe = sanitize_like_query(query)
-    terms = dict.fromkeys(part.strip('"').casefold() for part in re.findall(r'"[^"]+"|[^"\s]+', safe))
+
+    def fold(text: str) -> str:
+        # unicode61 removes Latin accents. LIKE (including emoji sequences)
+        # instead requires the literal spelling, without Unicode normalization.
+        text = text.casefold()
+        if like or text.isascii():
+            return text
+        return re.sub(r"(?<=[a-z])[\u0300-\u036f]+", "", unicodedata.normalize("NFD", text))
+
+    terms = dict.fromkeys(fold(part.strip('"')) for part in re.findall(r'"[^"]+"|[^"\s]+', safe))
     if not terms or "" in terms:
         return None
-    folded = content.casefold()
+    raw = content.casefold()
+    folded = fold(content)
     offsets = range(len(content))
-    if len(folded) != len(content):
-        # Only expanding folds (e.g. ß) need a non-identity character map.
+    if len(raw) != len(content) or folded != raw:
+        # Keep each decomposed accent with its base character. A fold may
+        # consume several stored characters or expand one (e.g. ß -> ss).
         offsets = array("I")
-        for index, char in enumerate(content):
+        for index, group in enumerate(re.finditer(r"." if like else r".[\u0300-\u036f]*", content, re.DOTALL)):
             if index % 4096 == 0 and expired():
                 return None
-            offsets.extend([index] * len(char.casefold()))
+            offsets.extend([group.start()] * len(fold(group.group())))
+        if len(offsets) != len(folded):
+            return None
+
+    def original_end(stop: int) -> int:
+        if stop == len(offsets):
+            return len(content)
+        return max(offsets[stop], offsets[stop - 1] + 1)
 
     # Advance the earliest occurrence until the latest end fits. Never
     # materialize every occurrence of a common term in a long message.
@@ -3806,17 +3827,17 @@ def _recall_match_span(content: str, query: str, expired) -> tuple[int, int] | N
         if pos < 0:
             return None
         heapq.heappush(heap, (pos, term))
-        end = max(end, offsets[pos + len(term) - 1] + 1)
+        end = max(end, original_end(pos + len(term)))
     while not expired():
         pos, term = heapq.heappop(heap)
         start = offsets[pos]
         if end - start <= _LCM_RECALL_SNIPPET_CHARS:
             return start, end
-        pos = folded.find(term, max(pos + 1, end - _LCM_RECALL_SNIPPET_CHARS))
+        pos = folded.find(term, bisect_left(offsets, end - _LCM_RECALL_SNIPPET_CHARS, pos + 1))
         if pos < 0:
             break
         heapq.heappush(heap, (pos, term))
-        end = max(end, offsets[pos + len(term) - 1] + 1)
+        end = max(end, original_end(pos + len(term)))
     return None
 
 

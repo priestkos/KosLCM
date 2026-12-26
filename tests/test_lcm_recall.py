@@ -1471,6 +1471,20 @@ def test_recall_search_timeout_is_not_empty_coverage(recall_engine, monkeypatch,
     assert payload["timeout"] is True
 
 
+@pytest.mark.parametrize("word", ["naïve", "nai\u0308ve"])
+def test_strict_fts_preserves_unicode61_latin_accent_match(recall_engine, monkeypatch, word):
+    recall_engine._config.embeddings_enabled = False
+    prefix = "Straße " * 60
+    text = prefix + word + " cafe\u0301"
+    sid = recall_engine._store.append("gold", {"role": "user", "content": text})
+    result = _recall(recall_engine, monkeypatch, query="naive/cafe", detail="answer_ready")
+    assert result["provenance"]["coverage"]["fts"] == "ok"
+    hit = result["hits"][0]
+    assert hit["store_id"] == sid
+    assert hit["snippet"] == text[len(prefix):]
+    assert hit["evidence_span"] == {"char_start": len(prefix), "char_end": len(text)}
+
+
 def test_recall_store_failure_is_not_an_empty_success(recall_engine, monkeypatch):
     recall_engine._config.embeddings_enabled = False
 
