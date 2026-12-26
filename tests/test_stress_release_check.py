@@ -142,7 +142,7 @@ def test_stress_cli_smoke_writes_results_summary_and_uses_output_sandbox(tmp_pat
         "lifecycle_soak_and_profile_rebinds",
     }
     assert all(case["ok"] is True for case in results["cases"].values())
-    assert str(output_dir) in serialized
+    assert json.dumps(str(output_dir))[1:-1] in serialized
     _assert_path_under(results["run_dir"], output_dir)
     _assert_path_under(results["results_path"], output_dir)
     _assert_path_under(results["summary_path"], output_dir)

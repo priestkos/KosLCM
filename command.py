@@ -523,6 +523,7 @@ def _status_text(engine) -> str:
         f"database_path_source: {runtime_identity.get('database_path_source', '(unknown)')}",
         f"database_exists: {_fmt_bool(db_exists)}",
         f"database_size: {_fmt_size(db_size) if db_exists else 'missing'}",
+        f"periodic_backup: {status.get('periodic_backup', {})}",
         f"compression_count: {engine.compression_count}",
         f"total_compactions: {status.get('total_compactions', 0)}",
         f"total_compactions_scope: {status.get('total_compactions_scope', 'current_conversation')}",

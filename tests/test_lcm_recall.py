@@ -860,6 +860,8 @@ def test_answer_ready_centers_message_content_on_exact_chunk_span(
     expected_offset = (match_start + match_end) // 2 - 1_200
     assert hit["store_id"] == store_id
     assert hit["content_offset"] == expected_offset
+    assert hit["citation"]["content_offset"] == expected_offset
+    assert hit["expand_hint"] == f"lcm_expand(store_id={store_id}, content_offset={expected_offset})"
     assert len(hit["content"]) == 2_400
     assert match in hit["content"]
     assert hit["content_chars"] == len(content)
@@ -1154,6 +1156,59 @@ def test_recall_uses_recall_timeout_budget(recall_engine, monkeypatch):
     payload = _recall(recall_engine, monkeypatch, include="verbatim", limit=5)
     assert payload.get("timeout") is not True
     assert payload["hits"]
+
+
+def test_recall_fts_finds_oldest_matching_message_beyond_candidate_window(
+    recall_engine, monkeypatch
+):
+    recall_engine._config.embeddings_enabled = False
+    oldest = recall_engine._store.append(
+        "session-old",
+        {"role": "user", "content": "cobalt-orchid immutable recovery note"},
+    )
+    for index in range(75):
+        recall_engine._store.append(
+            f"session-new-{index}",
+            {"role": "user", "content": f"ordinary recent note {index}"},
+        )
+
+    payload = _recall(
+        recall_engine,
+        monkeypatch,
+        provider=MockProvider(),
+        query="cobalt orchid",
+        include="verbatim",
+        limit=1,
+    )
+
+    assert payload["provenance"]["coverage"]["fts"] == "ok"
+    assert payload["hits"][0]["store_id"] == oldest
+
+
+def test_recall_like_fallback_preserves_late_literal_and_reports_bound(recall_engine, monkeypatch):
+    recall_engine._config.embeddings_enabled = False
+    text = "ß" * 3100 + "🧠" + "z" * 3100
+    row_id = recall_engine._store.append("session-old", {"role": "user", "content": text})
+    payload = _recall(recall_engine, monkeypatch, query="🧠", detail="answer_ready", limit=1)
+    hit = payload["hits"][0]
+    assert hit["store_id"] == row_id
+    assert "🧠" in hit["content"]
+    assert hit["evidence_span"] == {"char_start": 3100, "char_end": 3101}
+    assert payload["provenance"]["coverage"]["fts"] == "bounded"
+    assert "LIKE fallback" in payload["degraded_reason"]
+
+
+def test_recall_store_failure_is_not_an_empty_success(recall_engine, monkeypatch):
+    recall_engine._config.embeddings_enabled = False
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("private database detail")
+
+    monkeypatch.setattr(type(recall_engine._store), "search", unavailable)
+    payload = _recall(recall_engine, monkeypatch, include="verbatim")
+    assert payload["provenance"]["coverage"]["fts"] == "none"
+    assert "full-text arm unavailable" in payload["degraded_reason"]
+    assert "private database detail" not in json.dumps(payload)
 
 
 def test_bounded_chunk_coverage_surfaces_as_degraded(recall_engine, monkeypatch):
@@ -1565,6 +1620,47 @@ def _summary_entry(node_id, *, session_id="session-s", store_id=None):
     return {"hit": hit}
 
 
+@pytest.mark.parametrize("bad_id", ["not-an-integer", True, 1.5, 2**63, "9" * 5000], ids=["text", "bool", "float", "overflow", "long"])
+def test_invalid_recall_id_cannot_break_prefetch_or_claim_a_slot(bad_id):
+    entries = [_message_entry(2), _message_entry(bad_id), _message_entry(3)]
+    selected, _, rejected = lcm_tools._lcm_recall_citable_entries(
+        entries, limit=2, per_session_limit=2, expanded_limit=2, engine=_stub_engine([1, 2, 3]),
+    )
+    assert [entry["hit"]["store_id"] for entry in selected] == [2, 3]
+    assert rejected == 1
+
+
+def test_strict_recall_backfills_malformed_stale_and_forged_hits(recall_engine, monkeypatch):
+    recall_engine._config.embeddings_enabled = False
+    text = "kanban dashboard sprint raw source"
+    ids = [recall_engine._store.append(session, {"role": "user", "content": text})
+           for session in ("other", "wanted", "wanted", "wanted")]
+    hits = [
+        _message_entry(row_id, session_id="wanted", snippet="untrusted preview")["hit"]
+        for row_id in ([], "broken", 999999, *ids)
+    ]
+    hits[-3]["chunk_span"] = {"char_start": "broken", "char_end": -1}
+    hits[-2]["chunk_span"] = {"char_start": 0, "char_end": len(text)}
+    monkeypatch.setattr(lcm_tools, "_lcm_recall_fts_arm", lambda *a, **kw: (hits, None))
+    payload = _recall(recall_engine, monkeypatch, include="verbatim", detail="answer_ready", limit=1)
+    assert [hit["store_id"] for hit in payload["hits"]] == [ids[-1]]
+    hit = payload["hits"][0]
+    assert hit["session_id"] == "wanted"
+    assert hit["snippet"] == hit["content"] == text
+    assert hit["citation"] == {"tool": "lcm_expand", "store_id": ids[-1], "content_offset": 0}
+
+
+def test_strict_recall_rejects_cross_session_row_before_admission(recall_engine):
+    ids = [recall_engine._store.append(s, {"role": "user", "content": "same words"})
+           for s in ("different", "wanted")]
+    entries = [_message_entry(row_id, session_id="wanted") for row_id in ids]
+    selected, _, rejected = lcm_tools._lcm_recall_citable_entries(
+        entries, limit=1, per_session_limit=1, expanded_limit=1, engine=recall_engine,
+    )
+    assert [entry["hit"]["store_id"] for entry in selected] == [ids[1]]
+    assert rejected == 1
+
+
 def test_reference_strict_backfills_past_every_uncitable_candidate_shape():
     """The three uncitable shapes lose their slot to the next citable hit.
 
@@ -1574,7 +1670,7 @@ def test_reference_strict_backfills_past_every_uncitable_candidate_shape():
     All three are skipped and the selection continues down the ranking, so the
     delivered count still reaches ``limit``.
     """
-    span = {"char_start": 0, "char_end": 40}
+    span = {"char_start": 0, "char_end": len(_stub_row_text(1))}
     ordered = [
         _summary_entry(901),
         _message_entry(1, chunk_span=span),
@@ -1888,6 +1984,34 @@ def test_summary_only_session_still_yields_citable_evidence_in_strict_mode(
     assert all(hit["session_id"] == "session-gold" for hit in hits)
     assert all(hit["content_offset"] == 0 for hit in hits)
     assert "kanban dashboard sprint rollup" not in json.dumps(hits)
+
+
+def test_summary_prefers_matching_raw_evidence_over_earlier_sources(recall_engine, monkeypatch):
+    text = "The cobalt orchid launch code is seven."
+    ids = [recall_engine._store.append("gold", {"role": "user", "content": content})
+           for content in ("ordinary weather note", text)]
+    node = _add_summary(recall_engine, "Generated prose about cobalt orchid", session_id="gold",
+                        created_at=10.0, source_ids=ids)
+    _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])
+    payload = _recall(recall_engine, monkeypatch, query="cobalt orchid", include="summaries",
+                      detail="answer_ready", limit=1)
+    hit = payload["hits"][0]
+    assert hit["store_id"] == ids[1]
+    assert hit["source_node_id"] == node
+    assert hit["arms"] == ["summary"]
+    assert hit["snippet"] == hit["content"] == text
+    assert hit["citation"] == {"tool": "lcm_expand", "store_id": ids[1], "content_offset": 0}
+
+
+def test_summary_rejects_corrupt_lineage_and_backfills(recall_engine, monkeypatch):
+    ids = [recall_engine._store.append(session, {"role": "user", "content": "cobalt orchid"})
+           for session in ("foreign", "gold", "gold")]
+    node = _add_summary(recall_engine, "cobalt orchid", session_id="gold", created_at=10.0,
+                        source_ids=[ids[0], f"{ids[1]}junk", ids[2]])
+    _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])
+    payload = _recall(recall_engine, monkeypatch, query="cobalt orchid", include="summaries",
+                      detail="answer_ready", limit=3)
+    assert [hit["store_id"] for hit in payload["hits"]] == [ids[2]]
 
 
 def test_summary_nodes_come_back_as_non_evidence_leads(recall_engine, monkeypatch):

@@ -149,9 +149,20 @@ def _config_bool_disabled(value) -> bool:
     return False
 
 
+def _active_hermes_home() -> Path:
+    """Resolve the current profile without caching it across calls."""
+    try:
+        from hermes_constants import get_hermes_home
+    except ModuleNotFoundError as exc:
+        if exc.name != "hermes_constants":
+            raise
+        # Standalone scripts and plugin-only tests may run without Hermes.
+        return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+    return get_hermes_home()
+
+
 def _hermes_config_path() -> Path:
-    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
-    return home / "config.yaml"
+    return _active_hermes_home() / "config.yaml"
 
 
 def _load_hermes_config_yaml() -> dict[str, Any]:
@@ -309,6 +320,10 @@ class _EnvFieldSpec:
 # preset-field lookups from the same list so the field/env/type mapping is not
 # duplicated. Order mirrors the historical ``from_env`` order for readability.
 ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
+    _EnvFieldSpec("periodic_backup_enabled", "LCM_PERIODIC_BACKUP_ENABLED", bool),
+    _EnvFieldSpec("periodic_backup_interval_seconds", "LCM_PERIODIC_BACKUP_INTERVAL_SECONDS", float),
+    _EnvFieldSpec("periodic_backup_keep_last", "LCM_PERIODIC_BACKUP_KEEP_LAST", int),
+    _EnvFieldSpec("periodic_backup_destination", "LCM_PERIODIC_BACKUP_DESTINATION", str),
     _EnvFieldSpec("fresh_tail_count", "LCM_FRESH_TAIL_COUNT", int),
     _EnvFieldSpec("fresh_tail_max_tokens", "LCM_FRESH_TAIL_MAX_TOKENS", int),
     _EnvFieldSpec("leaf_chunk_tokens", "LCM_LEAF_CHUNK_TOKENS", int),
@@ -601,6 +616,15 @@ class LCMConfig:
     expansion_timeout_ms: int = 120_000
 
     # -- Storage ---
+    # -- Optional process-local periodic backup publication ---
+    # Strict validation is intentionally deferred to periodic_backup so an
+    # invalid optional setting is reported as a typed registration error and
+    # can never break ordinary LCM construction or be silently coerced.
+    periodic_backup_enabled: Any = False
+    periodic_backup_interval_seconds: Any = 3600.0
+    periodic_backup_keep_last: Any = 3
+    periodic_backup_destination: Any = ""
+
     database_path: str = ""       # empty = HERMES_HOME/lcm.db; LCM_DATABASE_PATH may override
 
     # -- Embeddings (default-off until a provider/model are configured) ---
@@ -844,6 +868,11 @@ class LCMConfig:
         # Every other scalar LCM_* override is applied uniformly from the spec.
         for spec in ENV_FIELD_SPECS:
             if spec.name in _SOURCE_TRACKED_ENV_FIELDS:
+                continue
+            # Do not silently substitute defaults for invalid backup policy.
+            if spec.name.startswith("periodic_backup_"):
+                if spec.env_key in os.environ:
+                    setattr(c, spec.name, os.environ[spec.env_key])
                 continue
             parser = _PARSER_BY_TYPE[spec.py_type]
             setattr(c, spec.name, parser(spec.env_key, getattr(c, spec.name)))

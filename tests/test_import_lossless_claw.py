@@ -345,7 +345,7 @@ def test_dry_run_does_not_create_target_db(tmp_path: Path):
 
 def test_dry_run_handles_uri_reserved_source_db_path(tmp_path: Path):
     importer = load_importer_module()
-    source_db = tmp_path / "lossless#archive?.db"
+    source_db = tmp_path / ("lossless#archive%3F.db" if sys.platform == "win32" else "lossless#archive?.db")
     target_db = tmp_path / "target-lcm.db"
     create_lossless_source(source_db)
 
@@ -671,7 +671,7 @@ def test_apply_imports_messages_with_provenance_backup_and_search(tmp_path: Path
 def test_apply_backs_up_uri_reserved_target_db_path(tmp_path: Path):
     importer = load_importer_module()
     source_db = tmp_path / "lossless.db"
-    target_db = tmp_path / "target#archive?.db"
+    target_db = tmp_path / ("target#archive%3F.db" if sys.platform == "win32" else "target#archive?.db")
     create_lossless_source(source_db)
     existing_store = MessageStore(target_db)
     existing_store.append(
@@ -695,7 +695,7 @@ def test_apply_backs_up_uri_reserved_target_db_path(tmp_path: Path):
     assert result.backup_path is not None
     backup_path = Path(result.backup_path)
     assert backup_path.exists()
-    assert backup_path.name.startswith("target#archive?.db.backup-")
+    assert backup_path.name.startswith(f"{target_db.name}.backup-")
 
     backup_conn = sqlite3.connect(backup_path)
     backup_rows = backup_conn.execute("SELECT session_id, content FROM messages").fetchall()

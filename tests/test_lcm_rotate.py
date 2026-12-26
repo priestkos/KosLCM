@@ -450,6 +450,10 @@ def test_rotate_apply_does_not_corrupt_source_lineage_on_next_compress(tmp_path,
     assert nodes, "compress() should have produced at least one summary node"
     summary_node = nodes[0]
 
+    # The system prompt exists only on the host. Do not duplicate raw history.
+    assert [row["content"] for row in engine._store.get_session_messages(engine._session_id)] == [
+        msg["content"] for msg in messages[1:]
+    ]
     # source_ids must reference the actual raw rows the summary covers.
     # Empty or post-frontier-only source_ids would mean the lineage was
     # severed by the in-process marker filter.

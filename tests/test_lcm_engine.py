@@ -363,7 +363,7 @@ def test_lcm_tool_status_includes_optional_cache_usage_metrics(engine):
     assert payload["cache_read_ratio"] == 0.381
     assert payload["last_compression_status"] == "idle"
     assert payload["last_compression_noop_reason"] == ""
-    assert payload["runtime_identity"]["plugin_name"] == "hermes-lcm"
+    assert payload["runtime_identity"]["plugin_name"] == "kos-lcm"
     assert payload["runtime_identity"]["database_path_source"] == "config.database_path"
     assert payload["config"]["summary_timeout_ms"] == 60_000
 
@@ -1170,7 +1170,7 @@ def test_lcm_tool_status_reports_runtime_identity_before_session_binding(tmp_pat
     payload = json.loads(lcm_tools.lcm_status({}, engine=engine))
 
     assert payload["error"] == "No active session"
-    assert payload["runtime_identity"]["plugin_name"] == "hermes-lcm"
+    assert payload["runtime_identity"]["plugin_name"] == "kos-lcm"
     assert payload["runtime_identity"]["session_bound"] is False
     assert payload["runtime_identity"]["database_path_source"] == "config.database_path"
 
@@ -1193,8 +1193,8 @@ def test_get_status_exposes_runtime_identity_for_loaded_plugin_tree(tmp_path):
     repo_root = Path(__file__).resolve().parent.parent
 
     assert identity["engine"] == "lcm"
-    assert identity["plugin_name"] == "hermes-lcm"
-    assert identity["plugin_version"] == "1.0.0-rc.1"
+    assert identity["plugin_name"] == "kos-lcm"
+    assert identity["plugin_version"] == "1.1.0"
     assert Path(identity["plugin_path"]) == repo_root
     assert Path(identity["module_path"]).name == "engine.py"
     assert Path(identity["database_path"]) == db_path
@@ -1249,8 +1249,8 @@ def test_plugin_metadata_defaults_when_manifest_missing_before_first_read(tmp_pa
 def test_lcm_doctor_json_includes_runtime_identity(engine):
     payload = json.loads(engine.handle_tool_call("lcm_doctor", {}))
 
-    assert payload["runtime_identity"]["plugin_name"] == "hermes-lcm"
-    assert payload["runtime_identity"]["plugin_version"] == "1.0.0-rc.1"
+    assert payload["runtime_identity"]["plugin_name"] == "kos-lcm"
+    assert payload["runtime_identity"]["plugin_version"] == "1.1.0"
     assert "plugin_git_commit" in payload["runtime_identity"]
 
 
@@ -10676,7 +10676,8 @@ class TestEngineCompress:
         finally:
             instance.shutdown()
 
-        assert result == messages
+        assert "_compressed_summary" not in messages[0]
+        assert result == [{**messages[0], "_compressed_summary": True}, *messages[1:]]
         assert len(nodes) == 1
         assert nodes[0].node_id == node_id
         assert instance._ingest_cursor == len(result)
@@ -12513,7 +12514,11 @@ class TestSessionRollover:
 
         assert "LCM session-end lifecycle finalization interrupted" in caplog.text
 
-    def test_on_session_end_returns_quickly_under_real_sqlite_writer_lock(self, engine, caplog):
+    @pytest.mark.parametrize("budget_ms", [50, 500])
+    def test_on_session_end_returns_quickly_under_real_sqlite_writer_lock(
+        self, engine, caplog, monkeypatch, budget_ms,
+    ):
+        monkeypatch.setattr(lcm_engine, "_SESSION_END_BUSY_TIMEOUT_MS", budget_ms)
         engine.on_session_start("test-session", platform="discord")
         engine._store._conn.execute("PRAGMA busy_timeout=750")
         engine._lifecycle._conn.execute("PRAGMA busy_timeout=750")
@@ -12524,13 +12529,14 @@ class TestSessionRollover:
         try:
             started = time.monotonic()
             with caplog.at_level(logging.WARNING):
-                engine.on_session_end("test-session", [{"role": "user", "content": "hello"}])
+                result = engine.on_session_end("test-session", [{"role": "user", "content": "hello"}])
             elapsed = time.monotonic() - started
         finally:
             locker.execute("ROLLBACK")
             locker.close()
 
-        assert elapsed < 0.3
+        assert result == lcm_engine.SessionEndResult(False, "raw", "sqlite_locked")
+        assert budget_ms / 1000 <= elapsed < budget_ms / 1000 + 0.25
         assert engine._store._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 750
         assert engine._lifecycle._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 750
         assert "LCM session-end raw-message ingest skipped due to SQLite lock" in caplog.text
@@ -15666,8 +15672,8 @@ class TestSessionRollover:
             bypass_state = engine._lifecycle.get_by_conversation("later-bypass-conversation")
             assert normal_state is not None
             assert normal_state.last_finalized_session_id == "shared-session"
-            assert bypass_state is not None
-            assert bypass_state.last_finalized_session_id != "shared-session"
+            # A stateless bind must not even create an empty lifecycle row (#672).
+            assert bypass_state is None
         finally:
             engine.shutdown()
 
@@ -20508,6 +20514,7 @@ class TestDeferredMaintenanceDebt:
         include_lcm_note=True,
         *,
         _save_assembly=None,
+        preserve_leading_user=False,
     ):
         # Isolate debt behavior without claiming save provenance for this projection.
         return [system_msg, *tail_messages]
@@ -21041,7 +21048,7 @@ class TestAssemblyGuardrails:
 
         result = instance.compress(messages, current_tokens=90)
 
-        assert result == [messages[0], messages[-1]]
+        assert result == messages[:2]  # Keep the sole request, not an assistant-only tail.
         assert instance.compression_count == 1
         assert instance._ingest_cursor == len(result)
         assert not instance.get_status()["overflow_recovery_failed"]
@@ -21078,7 +21085,7 @@ class TestAssemblyGuardrails:
 
         result = instance.compress(messages, current_tokens=100)
 
-        assert result == [messages[0], messages[-1]]
+        assert result == messages[:2]  # Keep the sole request, not an assistant-only tail.
         assert lcm_engine_module.count_messages_tokens(result) < 70
 
     def test_forced_overflow_recovery_does_not_duplicate_existing_summary_message(self, tmp_path, monkeypatch):
@@ -22445,18 +22452,25 @@ class TestEngineTools:
             "UPDATE messages SET timestamp = ? WHERE store_id = ?",
             (5000.0, best_id),
         )
-        first_repeated_id = None
+        repeated_ids = []
         for idx in range(600):
             store_id = engine._store.append(
                 "test-session",
                 {"role": "assistant", "content": f"foo/bar baz foo foo foo foo low assistant {idx}"},
             )
-            if first_repeated_id is None:
-                first_repeated_id = store_id
+            repeated_ids.append(store_id)
             engine._store._conn.execute(
                 "UPDATE messages SET timestamp = ? WHERE store_id = ?",
                 (5000.0, store_id),
             )
+        # A still newer, lower-ranked row must not win on store_id alone.
+        newest_id = engine._store.append(
+            "test-session",
+            {"role": "assistant", "content": "foo/bar baz direct assistant"},
+        )
+        engine._store._conn.execute(
+            "UPDATE messages SET timestamp = ? WHERE store_id = ?", (5000.0, newest_id)
+        )
         engine._store._conn.commit()
         monkeypatch.setattr(
             engine._store,
@@ -22473,8 +22487,9 @@ class TestEngineTools:
         assert len(result["results"]) == 1
         assert result["results"][0]["role"] == "assistant"
         # #168: compound punctuation is sanitized to terms and stays on FTS.
-        assert result["results"][0]["store_id"] == first_repeated_id
-        assert "low assistant 0" in result["results"][0]["snippet"]
+        # Equal timestamp, role and BM25 rank break on descending store_id.
+        assert result["results"][0]["store_id"] == repeated_ids[-1]
+        assert "low assistant 599" in result["results"][0]["snippet"]
 
     def test_handle_grep_like_fallback_recency_extends_tied_cap_for_json_penalty(self, engine):
         best_id = engine._store.append(
@@ -26273,6 +26288,20 @@ class TestHandleGrepCrossSession:
         assert sessions_seen == {"test-session"}
 
 
+def _payload_link(link, target, request):
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        import _winapi
+        directory = link.parent.parent / "outside-payloads"
+        directory.mkdir()
+        _winapi.CreateJunction(str(directory), str(link))
+        request.addfinalizer(link.rmdir)
+        assert link.resolve() == directory.resolve()
+
+
 class TestHandleGrepExternalizedPayloads:
     def _externalize(self, engine, content, tool_call_id="call-search"):
         before = set(Path(engine._hermes_home, "lcm-large-outputs").glob("*.json"))
@@ -26598,7 +26627,16 @@ class TestHandleGrepExternalizedPayloads:
             refs_probed.append(ref)
             return {"readable": False, "error": "missing"}
 
+        real_lstat = Path.lstat
+        regular = Path(__file__).lstat()
+
+        def payload_stat(path):
+            if path.parent == storage and path.name.startswith("payload-"):
+                return regular
+            return real_lstat(path)
+
         monkeypatch.setattr(Path, "iterdir", many_payloads)
+        monkeypatch.setattr(Path, "lstat", payload_stat)
         monkeypatch.setattr(lcm_tools, "_inspect_externalized_payload_metadata", reject_probe)
 
         result = json.loads(
@@ -26687,6 +26725,7 @@ class TestHandleGrepExternalizedPayloads:
 
     def test_auto_discovery_keeps_malformed_symlink_and_foreign_payloads_fail_closed(
         self,
+        request,
         externalized_search_engine,
     ):
         valid_ref = self._externalize(externalized_search_engine, "valid needle " * 20)
@@ -26699,7 +26738,7 @@ class TestHandleGrepExternalizedPayloads:
             json.dumps({"session_id": "foreign-session", "content": "needle"}),
             encoding="utf-8",
         )
-        (storage / "linked.json").symlink_to(storage / valid_ref)
+        _payload_link(storage / "linked.json", storage / valid_ref, request)
 
         result = json.loads(
             externalized_search_engine.handle_tool_call(
@@ -26742,7 +26781,7 @@ class TestHandleGrepExternalizedPayloads:
         assert [item["ref"] for item in filtered["results"]] == [current_ref]
         assert "not owned by the active session" in rejected["error"]
 
-    def test_explicit_refs_reject_invalid_and_symlink_refs(self, externalized_search_engine):
+    def test_explicit_refs_reject_invalid_and_symlink_refs(self, externalized_search_engine, request):
         invalid = json.loads(
             externalized_search_engine.handle_tool_call(
                 "lcm_grep",
@@ -26756,7 +26795,13 @@ class TestHandleGrepExternalizedPayloads:
         ref = self._externalize(externalized_search_engine, "needle target " * 20)
         storage = Path(externalized_search_engine._hermes_home, "lcm-large-outputs")
         link = storage / "linked.json"
-        link.symlink_to(storage / ref)
+        _payload_link(link, storage / ref, request)
+        from hermes_lcm.externalize import read_externalized_payload_search_prefix
+        prefix = read_externalized_payload_search_prefix(
+            link.name, config=externalized_search_engine._config,
+            hermes_home=externalized_search_engine._hermes_home,
+        )
+        assert prefix["status"] == "symlink"
         symlink = json.loads(
             externalized_search_engine.handle_tool_call(
                 "lcm_grep",

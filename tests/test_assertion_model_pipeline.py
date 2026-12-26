@@ -260,7 +260,6 @@ def test_worker_start_failure_is_non_blocking_and_releases_process_slot(
     engine._session_id = "session-a"
     message = {"role": "user", "content": "Remember this exact row."}
     engine._store.append("session-a", message)
-    original_thread = engine_module.threading.Thread
 
     class BrokenThread:
         def __init__(self, *args, **kwargs):
@@ -270,19 +269,19 @@ def test_worker_start_failure_is_non_blocking_and_releases_process_slot(
             raise RuntimeError("synthetic thread start failure")
 
     try:
-        monkeypatch.setattr(engine_module.threading, "Thread", BrokenThread)
-        assert engine._schedule_pre_compaction_assertions([message]) is False
+        # Windows subprocess pipe readers also need real threads during get_status.
+        with monkeypatch.context() as worker:
+            worker.setattr(engine_module.threading, "Thread", BrokenThread)
+            assert engine._schedule_pre_compaction_assertions([message]) is False
         status = engine.get_status()["assertion_extraction"]
         assert status["busy"] is False
         assert status["sources_failed"] == 1
         assert "synthetic thread start failure" in status["last_error"]
 
-        monkeypatch.setattr(engine_module.threading, "Thread", original_thread)
         assert engine._schedule_pre_compaction_assertions([message]) is True
         assert engine._assertion_extraction_idle.wait(3)
         assert len(engine._assertions.query_assertions()) == 1
     finally:
-        monkeypatch.setattr(engine_module.threading, "Thread", original_thread)
         assert engine._assertion_extraction_idle.wait(3)
         engine.shutdown()
 

@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 import hashlib
 import json
 
+from . import manual_close
 from .dag import SummaryNode
 from .message_content import text_content_for_pattern_matching
 from .sanitize import _contains_sensitive_redaction
@@ -373,6 +374,7 @@ class CompactionMixin:
         """Run compaction and leave a terminal public status on every failure."""
         try:
             self._compress_boundary_marker = None
+            self._manual_close_base = None
             result = self._compress_impl(
                 messages,
                 current_tokens=current_tokens,
@@ -522,8 +524,25 @@ class CompactionMixin:
                 )
             )
             return sanitized_messages
-        anchor_source_messages = list(working_messages)
+        retained = self._retained_view(working_messages)
+        assembled_input = working_messages
         pressure_messages = messages if len(messages) == len(working_messages) else working_messages
+        former_prompt = None
+        if retained:
+            former_prompt = working_messages[1]
+            # Undo only the exact splice witnessed at assembly. Otherwise a
+            # generated summary can swallow the first real assistant/tool pair.
+            splice = retained["splice"]
+            if splice > 0 and retained["count"] > 2:
+                assistant = working_messages[2]
+                content = assistant.get("content")
+                if isinstance(content, (str, list)) and splice <= len(content):
+                    working_messages = list(working_messages)
+                    working_messages[2] = {**assistant, "content": content[splice:] or None}
+                    # Preserve raw pressure for other turns, but never count the generated prefix.
+                    pressure_messages = list(pressure_messages)
+                    pressure_messages[2] = working_messages[2]
+        anchor_source_messages = list(working_messages)
         leaf_compacted_this_turn = False
         dropped_replayed_scaffold_messages = False
         leaf_passes = 0
@@ -599,10 +618,7 @@ class CompactionMixin:
                 break
             fresh_tail_start = self._fresh_tail_start(pressure_messages)
 
-            # Keep only a real system prompt anchored. Gateway sessions may
-            # pass only conversation messages, so index 0 can be an old user
-            # turn; that must remain eligible for compaction instead of being
-            # replayed forever as fresh-looking intent.
+            # A lone real request after the system stays raw until superseded.
             leading_anchor_count = self._leading_anchor_count(working_messages)
             if fresh_tail_start <= leading_anchor_count:
                 noop_reason = "no eligible raw backlog outside fresh tail"
@@ -614,6 +630,7 @@ class CompactionMixin:
             candidate_start = leading_anchor_count
             while (
                 candidate_start < fresh_tail_start
+                and working_messages[candidate_start] is not former_prompt
                 and self._is_replayed_context_scaffold_message(working_messages[candidate_start])
             ):
                 candidate_start += 1
@@ -631,6 +648,8 @@ class CompactionMixin:
                 self._current_compress_store_ids_by_message_id = self._get_store_id_map_for_messages(
                     working_messages[leading_anchor_count:]
                 )
+                if former_prompt is not None and leading_anchor_count == 1:
+                    self._current_compress_store_ids_by_message_id[id(former_prompt)] = retained["prompt"]
                 compactable_pairs = list(
                     zip(
                         working_messages[candidate_start:fresh_tail_start],
@@ -839,7 +858,12 @@ class CompactionMixin:
             source_lineage_chunk = [
                 message for message in source_lookup_chunk if id(message) not in dependent_reply_message_ids
             ]
-            source_store_ids = self._get_store_ids_for_messages(source_lineage_chunk)
+            if former_prompt is not None and any(msg is former_prompt for msg in source_lineage_chunk):
+                source_store_ids = [retained["prompt"], *self._get_store_ids_for_messages(
+                    [msg for msg in source_lineage_chunk if msg is not former_prompt]
+                )]
+            else:
+                source_store_ids = self._get_store_ids_for_messages(source_lineage_chunk)
             source_store_ids = sorted(dict.fromkeys(source_store_ids))
             consumed_store_ids = self._get_store_ids_for_messages(source_lookup_chunk)
             consumed_store_ids = sorted(dict.fromkeys(consumed_store_ids))
@@ -870,7 +894,7 @@ class CompactionMixin:
                     save_published[node.node_id] = node
             self._invalidate_rollups_for_published_node(node)
             self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)
-            self._last_compacted_store_id = max(consumed_store_ids) if consumed_store_ids else 0
+            self._last_compacted_store_id = max([self._last_compacted_store_id, *consumed_store_ids])
             self._persist_frontier_marker()
 
             pressure_remaining_messages = pressure_messages[leading_anchor_count + selected_raw_len:]
@@ -931,7 +955,8 @@ class CompactionMixin:
                 leading_anchor_count = self._leading_anchor_count(working_messages)
                 compressed = self._assemble_overflow_recovery_context(
                     working_messages[0] if leading_anchor_count else None,
-                    working_messages[leading_anchor_count:],
+                    working_messages[1 if leading_anchor_count else 0:],
+                    preserve_leading_user=leading_anchor_count == 2,
                     assembly_cap_override=recovery_assembly_cap,
                 )
                 return self._finalize_forced_overflow_result(
@@ -940,6 +965,8 @@ class CompactionMixin:
                     assembly_cap_override=recovery_assembly_cap,
                     ingest_cleanup_changed_active_context=ingest_cleanup_changed_active_context,
                 )
+            if retained and not dropped_replayed_scaffold_messages:
+                working_messages = assembled_input
             active_context_messages = self._drop_preexisting_generated_ignored_dependent_eof_replies(
                 working_messages,
                 preexisting_dependent_reply_records,
@@ -951,7 +978,8 @@ class CompactionMixin:
                 try:
                     sanitized_messages = self._assemble_context(
                         active_context_messages[0] if leading_anchor_count else None,
-                        active_context_messages[leading_anchor_count:],
+                        active_context_messages[1 if leading_anchor_count else 0:],
+                        preserve_leading_user=leading_anchor_count == 2,
                         assembly_cap_override=recovery_assembly_cap,
                     )
                 finally:
@@ -1037,7 +1065,8 @@ class CompactionMixin:
         try:
             compressed = self._assemble_context(
                 working_messages[0] if leading_anchor_count else None,
-                working_messages[leading_anchor_count:],
+                working_messages[1 if leading_anchor_count else 0:],
+                preserve_leading_user=leading_anchor_count == 2,
                 assembly_cap_override=recovery_assembly_cap,
                 **({"_save_assembly": save_assembly} if save_published else {}),
             )
@@ -1082,6 +1111,10 @@ class CompactionMixin:
         # compress() output is consumed directly by the main loop in some
         # edge cases (e.g. forced overflow recovery bypassing _assemble_context).
         compressed = self._sanitize_active_context_messages(compressed)
+        if force and leaf_passes == 1 and len(compressed) == 1:
+            self._manual_close_base = manual_close.issue(
+                self._store, self._session_id, self._conversation_id, node, compressed,
+            )
         self._remember_session_end_compaction(
             save_evidence, compressed, save_published, save_assembly, native_save, save_leaf_inputs,
         )

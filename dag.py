@@ -735,25 +735,28 @@ class SummaryDAG:
         with self._db_lock:
             rows = self._conn.execute(
                 """
-                WITH RECURSIVE source_walk(source_type, source_id) AS (
-                    SELECT n.source_type, CAST(j.value AS INTEGER)
+                WITH RECURSIVE source_walk(session_id, source_type, source_id) AS (
+                    SELECT n.session_id, n.source_type, j.value
                     FROM summary_nodes n, json_each(n.source_ids) j
-                    WHERE n.node_id = ?
+                    WHERE n.node_id = ? AND j.type = 'integer' AND j.value > 0
 
                     UNION
 
-                    SELECT child.source_type, CAST(j.value AS INTEGER)
+                    SELECT child.session_id, child.source_type, j.value
                     FROM summary_nodes child
                     JOIN source_walk walk
                       ON walk.source_type = 'nodes'
                      AND child.node_id = walk.source_id
+                     AND child.session_id = walk.session_id
                     JOIN json_each(child.source_ids) j
+                    WHERE j.type = 'integer' AND j.value > 0
                 )
                 SELECT DISTINCT m.store_id
                 FROM source_walk walk
                 JOIN messages m
                   ON walk.source_type = 'messages'
                  AND m.store_id = walk.source_id
+                 AND m.session_id = walk.session_id
                 ORDER BY m.store_id
                 LIMIT ?
                 """,

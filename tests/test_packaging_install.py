@@ -422,8 +422,8 @@ def test_plugin_entrypoint_registers_lcm_context_engine():
     assert engine.name == "lcm"
     identity = engine.get_status()["runtime_identity"]
     repo_root = Path(__file__).resolve().parent.parent
-    assert identity["plugin_name"] == "hermes-lcm"
-    assert identity["plugin_version"] == "1.0.0-rc.1"
+    assert identity["plugin_name"] == "kos-lcm"
+    assert identity["plugin_version"] == "1.1.0"
     assert Path(identity["plugin_path"]) == repo_root
     assert identity["database_path_source"] in {"config.database_path", "hermes_home", "default_home"}
     assert identity["plugin_git_commit"]
@@ -574,12 +574,16 @@ def test_plugin_entrypoint_registers_bundled_skill_and_active_lcm_recall_policy(
 
     assert len(registered_skills) == 1
     name, path, description = registered_skills[0]
-    assert name == "hermes-lcm"
+    assert name == "kos-lcm"
     skill_md = Path(module.__file__).resolve().parent / "skills" / "hermes-lcm" / "SKILL.md"
     assert path == skill_md
     assert path.is_file()
     assert "recall" in description.lower()
     assert len(hooks["pre_llm_call"]) == 1
+    assert len(hooks.get("post_llm_call", [])) == 1
+    import yaml
+    manifest = yaml.safe_load((skill_md.parents[2] / "plugin.yaml").read_text(encoding="utf-8"))
+    assert set(manifest["provides_hooks"]) == set(hooks)
 
     policy_hook = hooks["pre_llm_call"][0]
     assert policy_hook(session_id="not-bound") is None
@@ -592,6 +596,13 @@ def test_plugin_entrypoint_registers_bundled_skill_and_active_lcm_recall_policy(
     assert "Hermes-LCM Recall Policy" in first["context"]
     assert "lcm_recall" in first["context"]
     assert "lcm_expand_query" in first["context"]
+    history = [{"role": "user", "content": "post-hook persistence probe"}]
+    hooks["post_llm_call"][0](session_id="active-session", context_compressor=ctx.engine,
+                              conversation_history=history)
+    assert ctx.engine._store._conn.execute(
+        "SELECT count(*) FROM messages WHERE session_id=? AND content=?",
+        ("active-session", history[0]["content"]),
+    ).fetchone()[0] == 1
     ctx.engine.shutdown()
 
 

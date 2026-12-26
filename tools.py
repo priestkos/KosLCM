@@ -9,11 +9,13 @@ import re
 import sqlite3
 import threading
 import time
+from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, TYPE_CHECKING
 
 from .externalize import (
+    _is_symlink_or_reparse_point,
     _inspect_top_level_json_string_fields_before_content as _externalized_top_level_fields_before_content,
     extract_externalized_ref,
     extract_externalized_refs,
@@ -1092,11 +1094,21 @@ def _query_terms_for_match_window(query: str | None) -> list[str]:
 
 
 def _content_offset_for_query_match(content: str, query: str | None) -> int:
+    terms = _query_terms_for_match_window(query)
+    if not terms and query:
+        terms = [query]
     folded = content.casefold()
-    for term in _query_terms_for_match_window(query):
+    for term in terms:
         index = folded.find(term.casefold())
         if index >= 0:
-            return index
+            if len(folded) == len(content):
+                return index
+            # Case folding can expand a character (ß -> ss). Offsets belong
+            # to the stored text, never the normalized search string.
+            for offset, char in enumerate(content):
+                index -= len(char.casefold())
+                if index < 0:
+                    return offset
     return 0
 
 
@@ -2492,6 +2504,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     has_current_session = bool(current_session_id)
     results: list[Dict[str, Any]] = []
 
+    is_recall = args.get("mode") == "recall"
+    bounded_search = False
     if content_scope in {"history", "both"}:
         try:
             msg_hits = engine._store.search(
@@ -2505,6 +2519,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 time_from=time_from,
                 time_to=time_to,
             )
+            bounded_search = getattr(msg_hits, "coverage", None) == "bounded"
             for hit in msg_hits:
                 results.append(
                     _shape_message_hit(
@@ -2515,6 +2530,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 )
         except Exception as exc:
             logger.warning("Message search failed: %s", exc)
+            if is_recall:
+                return json.dumps({"error": "message search failed"})
 
     # Summary-node search is intentionally current-session only. Cross-session
     # DAG expansion is deferred; returning summary hits without an expansion
@@ -2584,7 +2601,12 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             for ref in discovered_refs:
                 scan_counts["discovery_files"] += 1
                 path = storage_dir / ref
-                if path.is_symlink():
+                try:
+                    entry = path.lstat()
+                except OSError:
+                    scan_counts["rejected_invalid_or_unreadable"] += 1
+                    continue
+                if _is_symlink_or_reparse_point(entry):
                     scan_counts["rejected_symlink"] += 1
                     continue
                 metadata = _inspect_externalized_payload_metadata(
@@ -2630,7 +2652,11 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         for ref in candidate_refs:
             if externalized_refs is not None:
                 path = storage_dir / ref
-                if path.is_symlink():
+                try:
+                    entry = path.lstat()
+                except OSError:
+                    return json.dumps({"error": f"Externalized ref is not readable: {ref}"})
+                if _is_symlink_or_reparse_point(entry):
                     scan_counts["rejected_symlink"] += 1
                     return json.dumps({"error": f"Externalized ref is a symlink: {ref}"})
                 metadata = _inspect_externalized_payload_metadata(
@@ -2773,6 +2799,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         response["externalized_refs"] = externalized_refs
     if externalized_scan is not None:
         response["externalized_scan"] = externalized_scan
+    if is_recall and bounded_search:
+        response["_bounded_search"] = True
     return json.dumps(response)
 
 
@@ -2822,7 +2850,9 @@ def _run_within_deadline(
         finally:
             slots.release()
 
-    worker = threading.Thread(target=invoke, name=name, daemon=True)
+    # Hermes binds profile credentials to the calling context. Run this request
+    # with the same binding even on Python versions where threads start empty.
+    worker = threading.Thread(target=copy_context().run, args=(invoke,), name=name, daemon=True)
     try:
         worker.start()
     except BaseException:
@@ -3543,6 +3573,13 @@ def _lcm_recall_diverse_entries(
     return selected, dropped
 
 
+def _valid_recall_store_id(value: Any) -> bool:
+    """Accept positive SQLite row IDs without truncating floats or aliasing True to row 1."""
+    if isinstance(value, str) and 0 < len(value) <= 19 and value.isascii() and value.isdecimal():
+        value = int(value)
+    return type(value) is int and 0 < value < 2**63
+
+
 def _lcm_recall_reference_shape(hit: dict[str, Any], *, hydratable: bool) -> str | None:
     """Name the delivery shape that gives this hit a truthful source reference.
 
@@ -3563,7 +3600,7 @@ def _lcm_recall_reference_shape(hit: dict[str, Any], *, hydratable: bool) -> str
     """
     if hit.get("kind") == "summary":
         return None
-    if hit.get("store_id") is None:
+    if not _valid_recall_store_id(hit.get("store_id")):
         return None
     if hydratable:
         return "content_offset"
@@ -3853,7 +3890,7 @@ class _LcmRecallStrictSelector:
             hit = self._ordered[index]["hit"]
             index += 1
             store_id = hit.get("store_id")
-            if hit.get("kind") == "summary" or store_id is None:
+            if hit.get("kind") == "summary" or not _valid_recall_store_id(store_id):
                 continue
             store_id = int(store_id)
             if store_id not in window:
@@ -3898,7 +3935,7 @@ class _LcmRecallStrictSelector:
 
     def _forget(self, store_id: Any) -> None:
         """Drop a row nothing live or still-in-play depends on."""
-        if store_id is None:
+        if not _valid_recall_store_id(store_id):
             return
         store_id = int(store_id)
         if self.ledger.holds_store(store_id):
@@ -3911,6 +3948,19 @@ class _LcmRecallStrictSelector:
         row = self._row_for(hit.get("store_id"))
         if row is None or not str(row.get("content") or ""):
             return False
+        # A stale candidate must not attribute a different session's text to this hit.
+        if "session_id" in row and row["session_id"] != hit.get("session_id"):
+            return False
+        if "chunk_span" in hit:
+            span = hit["chunk_span"]
+            if not isinstance(span, dict):
+                return False
+            start, end = span.get("char_start"), span.get("char_end")
+            if (type(start) is not int or type(end) is not int
+                    or not 0 <= start < end <= len(row["content"])
+                    or hit.get("content_offset") != start
+                    or hit.get("snippet") != row["content"][start:min(end, start + _LCM_RECALL_SNIPPET_CHARS)]):
+                return False
         if hydratable:
             # Hydration cuts the delivered window out of this very row.
             return True
@@ -4243,7 +4293,7 @@ def _lcm_recall_fts_arm(
         }
         hit["expand_hint"] = _lcm_recall_excerpt_expand_hint(hit)
         hits.append(hit)
-    return hits, None
+    return hits, ({"coverage": "bounded"} if payload.get("_bounded_search") else None)
 
 
 def _lcm_recall_scan_bounds(engine: "LCMEngine") -> dict[str, Any]:
@@ -4267,6 +4317,7 @@ def _lcm_recall_summary_source_hits(
     engine: "LCMEngine",
     nodes: list[tuple[Any, float]],
     *,
+    query: str = "",
     current: str | None,
     candidate_limit: int,
     lead_limit: int,
@@ -4289,11 +4340,9 @@ def _lcm_recall_summary_source_hits(
     inheriting the node's slot. The node handles come back separately as
     non-evidence leads.
 
-    Bounded fan-out: within a node there is no per-message relevance signal (that
-    is what the FTS and chunk arms are for), so a deterministic ``store_id``-
-    ordered slice per node is taken and the arm stays inside its candidate
-    budget. The purpose is to make the SESSION reachable with citable evidence,
-    not to rank inside it.
+    Within each bounded source slice prefer an exact query match. Keep node
+    rank and stable store order otherwise: a semantic result need not share
+    any literal term with the query.
     """
     def require_remaining(stage: str) -> float:
         remaining = deadline - time.monotonic()
@@ -4330,9 +4379,8 @@ def _lcm_recall_summary_source_hits(
         read_dag._db_lock = threading.RLock()
 
         leads: list[dict[str, Any]] = []
-        ordered_ids: list[int] = []
-        seen: set[int] = set()
-        for node, _score in nodes:
+        sources: dict[int, tuple[int, int]] = {}
+        for rank, (node, _score) in enumerate(nodes):
             require_remaining("lineage traversal")
             if len(leads) < max(0, lead_limit):
                 lead: dict[str, Any] = {
@@ -4345,22 +4393,26 @@ def _lcm_recall_summary_source_hits(
                 if hint:
                     lead["expand_hint"] = hint
                 leads.append(lead)
-            if len(ordered_ids) >= candidate_limit:
+            if len(sources) >= candidate_limit:
                 continue
             for store_id in read_dag.source_message_ids(
                 node.node_id, limit=_LCM_RECALL_SUMMARY_SOURCE_PER_NODE
             ):
-                if store_id in seen:
-                    continue
-                seen.add(store_id)
-                ordered_ids.append(store_id)
+                sources.setdefault(store_id, (rank, node.node_id))
+                if len(sources) >= candidate_limit:
+                    break
         require_remaining("message hydration")
 
         hits: list[dict[str, Any]] = []
-        rows = (
-            read_store.get_batch(ordered_ids[:candidate_limit]) if ordered_ids else {}
-        )
-        for store_id in ordered_ids[:candidate_limit]:
+        rows = read_store.get_batch(list(sources)) if sources else {}
+        literal = query.strip().casefold()
+
+        def source_order(store_id: int) -> tuple[int, bool]:
+            require_remaining("source ranking")
+            content = rows.get(store_id, {}).get("content") or ""
+            return sources[store_id][0], literal not in content.casefold()
+
+        for store_id in sorted(sources, key=source_order):
             require_remaining("message shaping")
             row = rows.get(store_id)
             if row is None:
@@ -4376,6 +4428,7 @@ def _lcm_recall_summary_source_hits(
                 "source": row.get("source") or "",
                 "role": row.get("role"),
                 "timestamp": row.get("timestamp") or 0,
+                "source_node_id": sources[store_id][1],
                 # The excerpt is the row's own prefix, so offset 0 is the truth
                 # here rather than the fabricated default a consumer would guess.
                 "content_offset": 0,
@@ -4402,6 +4455,7 @@ def _lcm_recall_summary_arm(
     candidate_limit: int,
     lead_limit: int,
     deadline: float,
+    query: str = "",
     reference_strict: bool = False,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]]]:
     """Summary KNN arm: embedded summaries across ALL sessions (no filter)."""
@@ -4442,6 +4496,7 @@ def _lcm_recall_summary_arm(
         source_hits, leads = _lcm_recall_summary_source_hits(
             engine,
             nodes,
+            query=query,
             current=current,
             candidate_limit=candidate_limit,
             lead_limit=lead_limit,
@@ -4675,8 +4730,12 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 engine, query, candidate_limit=candidate_limit, deadline=deadline
             )
         except (_WorkerCapacityError, TimeoutError) as exc:
-            hits, fts_error = [], {"error": str(exc)}
-        if fts_error is not None:
+            hits, fts_error = [], {"error": str(exc), "timeout": isinstance(exc, TimeoutError)}
+        if fts_error and fts_error.get("coverage") == "bounded":
+            arm_hits["fts"] = hits
+            coverage["fts"] = "bounded"
+            degraded_reasons.append("full-text arm coverage bounded: LIKE fallback")
+        elif fts_error is not None:
             coverage["fts"] = "none"
             degraded_reasons.append("full-text arm unavailable")
             timed_out = timed_out or bool(fts_error.get("timeout"))
@@ -4775,6 +4834,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                             provider=provider,
                             candidate_limit=candidate_limit,
                             lead_limit=limit,
+                            query=query,
                             deadline=deadline,
                             reference_strict=reference_strict,
                         )
@@ -4824,6 +4884,22 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                     except Exception as exc:  # noqa: BLE001
                         coverage["chunk"] = "none"
                         degraded_reasons.append(f"chunk arm failed: {exc}")
+
+    # Validate before fusion: even an unusable ID would otherwise become a
+    # dictionary key, or alias another candidate (True and 1 compare equal).
+    malformed_hits = 0
+    if reference_strict:
+        for name, candidates in arm_hits.items():
+            valid = []
+            for candidate in candidates:
+                if candidate.get("kind") == "message_excerpt":
+                    if (not _valid_recall_store_id(candidate.get("store_id"))
+                            or not isinstance(candidate.get("session_id"), str)):
+                        malformed_hits += 1
+                        continue
+                    candidate = {**candidate, "store_id": int(candidate["store_id"])}
+                valid.append(candidate)
+            arm_hits[name] = valid
 
     # -- RRF fusion over the arms that produced hits (order fixes base-hit win) --
     # Per-arm weights down-weight the weak FTS arm so the 3-arm hybrid is never
@@ -5098,6 +5174,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 unreferenced_omitted += 1
                 continue
             item["content_offset"], item["content_returned_chars"] = span
+            if hydrated is not None:
+                item["snippet"] = hydrated["content"][:_LCM_RECALL_SNIPPET_CHARS]
+            item["expand_hint"] = _lcm_recall_excerpt_expand_hint(item)
+            if "source_node_id" in hit:
+                item["source_node_id"] = hit["source_node_id"]
+            item["citation"] = {
+                "tool": "lcm_expand", "store_id": item["store_id"], "content_offset": span[0],
+            }
         item_chars = len(json.dumps(item, ensure_ascii=False))
         if hits_out and response_chars + item_chars > _LCM_RECALL_RESPONSE_CHAR_CAP:
             response_cap_truncated = True
@@ -5167,7 +5251,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             expansion["reference_strict"] = True
             expansion["diversity_dropped_count"] = strict_selector.diversity_dropped
             expansion["unreferenced_dropped_count"] = (
-                strict_selector.unreferenced_dropped
+                strict_selector.unreferenced_dropped + malformed_hits
             )
             expansion["unreferenced_omitted_count"] = unreferenced_omitted
             expansion["summary_leads"] = summary_leads
@@ -6456,6 +6540,7 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
         "last_compression_status": full_status.get("last_compression_status", "idle"),
         "last_compression_noop_reason": full_status.get("last_compression_noop_reason", ""),
         "threshold_full_sweep": full_status.get("threshold_full_sweep"),
+        "periodic_backup": full_status.get("periodic_backup"),
         "model": full_status.get("model", ""),
         "provider": full_status.get("provider", ""),
         "raw_context_length": full_status.get("raw_context_length", engine.context_length),

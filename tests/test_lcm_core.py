@@ -4794,6 +4794,25 @@ class TestIngestExternalization:
         engine._session_id = "ingest-session"
         return engine, output_dir
 
+    def test_persisted_output_preserves_literal_crlf_and_checks_preview(self, tmp_path, monkeypatch):
+        import tempfile
+        from hermes_lcm.ingest_protection import recover_hermes_persisted_output
+
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        path = tmp_path / "hermes-results" / "literal.txt"
+        path.parent.mkdir()
+        literal = "prefix\r\nsecond\r\n"
+        path.write_bytes(literal.encode())
+        marker = (
+            "<persisted-output>\n"
+            f"This tool result was too large ({len(literal)} characters, 0.1 KB).\n"
+            f"Full output saved to: {path}\n\n"
+            "Preview (first 6 chars):\nprefix\n...\n</persisted-output>"
+        )
+        assert recover_hermes_persisted_output(marker) == literal
+        assert recover_hermes_persisted_output(marker.replace("\nprefix\n", "\nwrong!\n")) is None
+        assert recover_hermes_persisted_output(marker.replace(f"{len(literal)} characters", "1 characters")) is None
+
     def test_ingest_recovers_hermes_persisted_output_marker_before_externalization(self, tmp_path, monkeypatch):
         import tempfile
         import hermes_lcm.tools as lcm_tools

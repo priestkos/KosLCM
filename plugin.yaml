@@ -23,5 +23,6 @@ provides_tools:
 # PluginContext.register_tool is conditional to avoid shadowing message-aware dispatch.
 provides_hooks:
   - pre_llm_call
+  - post_llm_call
   - subagent_start
   - subagent_stop
