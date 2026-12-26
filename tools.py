@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import copy
+import heapq
 import json
 import logging
 import re
 import sqlite3
 import threading
 import time
+import unicodedata
+from array import array
+from bisect import bisect_left
 from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -81,7 +85,10 @@ from .retrieval_core import (
     run_knn,
 )
 from .rollup_store import RollupStore
-from .search_query import AGE_DECAY_RATE, normalize_search_sort
+from .search_query import (
+    AGE_DECAY_RATE, normalize_search_sort, requires_like_fallback,
+    sanitize_fts5_query, sanitize_like_query,
+)
 from .session_patterns import build_session_match_keys, compile_session_pattern
 from .sqlite_util import _sqlite_savepoint
 from .store import build_message_fts_spec
@@ -2531,7 +2538,10 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         except Exception as exc:
             logger.warning("Message search failed: %s", exc)
             if is_recall:
-                return json.dumps({"error": "message search failed"})
+                return json.dumps({
+                    "error": "message search failed",
+                    "timeout": isinstance(exc, TimeoutError),
+                })
 
     # Summary-node search is intentionally current-session only. Cross-session
     # DAG expansion is deferred; returning summary hits without an expansion
@@ -3769,6 +3779,68 @@ class _LcmRecallSelectionLedger:
         return True
 
 
+def _recall_match_span(content: str, query: str, expired) -> tuple[int, int] | None:
+    """Find a complete conjunction in one preview, in stored character coordinates."""
+    safe = sanitize_fts5_query(query)
+    like = requires_like_fallback(query, safe)
+    if like:
+        safe = sanitize_like_query(query)
+
+    def fold(text: str) -> str:
+        # unicode61 removes Latin accents. LIKE (including emoji sequences)
+        # instead requires the literal spelling, without Unicode normalization.
+        text = text.casefold()
+        if like or text.isascii():
+            return text
+        return re.sub(r"(?<=[a-z])[\u0300-\u036f]+", "", unicodedata.normalize("NFD", text))
+
+    terms = dict.fromkeys(fold(part.strip('"')) for part in re.findall(r'"[^"]+"|[^"\s]+', safe))
+    if not terms or "" in terms:
+        return None
+    raw = content.casefold()
+    folded = fold(content)
+    offsets = range(len(content))
+    if len(raw) != len(content) or folded != raw:
+        # Keep each decomposed accent with its base character. A fold may
+        # consume several stored characters or expand one (e.g. ß -> ss).
+        offsets = array("I")
+        for index, group in enumerate(re.finditer(r"." if like else r".[\u0300-\u036f]*", content, re.DOTALL)):
+            if index % 4096 == 0 and expired():
+                return None
+            offsets.extend([group.start()] * len(fold(group.group())))
+        if len(offsets) != len(folded):
+            return None
+
+    def original_end(stop: int) -> int:
+        if stop == len(offsets):
+            return len(content)
+        return max(offsets[stop], offsets[stop - 1] + 1)
+
+    # Advance the earliest occurrence until the latest end fits. Never
+    # materialize every occurrence of a common term in a long message.
+    heap = []
+    end = 0
+    for term in terms:
+        if expired():
+            return None
+        pos = folded.find(term)
+        if pos < 0:
+            return None
+        heapq.heappush(heap, (pos, term))
+        end = max(end, original_end(pos + len(term)))
+    while not expired():
+        pos, term = heapq.heappop(heap)
+        start = offsets[pos]
+        if end - start <= _LCM_RECALL_SNIPPET_CHARS:
+            return start, end
+        pos = folded.find(term, bisect_left(offsets, end - _LCM_RECALL_SNIPPET_CHARS, pos + 1))
+        if pos < 0:
+            break
+        heapq.heappush(heap, (pos, term))
+        end = max(end, original_end(pos + len(term)))
+    return None
+
+
 class _LcmRecallStrictSelector:
     """Rank-ordered admission that VERIFIES a candidate before it is admitted.
 
@@ -3813,7 +3885,10 @@ class _LcmRecallStrictSelector:
         per_session_limit: int,
         expanded_limit: int,
         wave_size: int = _LCM_RECALL_STRICT_READ_WAVE,
+        deadline: float | None = None,
     ) -> None:
+        self._deadline = deadline
+        self.timed_out = False
         self._ordered = ordered
         self._engine = engine
         self._cursor = 0
@@ -3946,7 +4021,7 @@ class _LcmRecallStrictSelector:
         """Prove this candidate can be cited, adopting a representation if needed."""
         hit = entry["hit"]
         row = self._row_for(hit.get("store_id"))
-        if row is None or not str(row.get("content") or ""):
+        if self._expired() or row is None or not str(row.get("content") or ""):
             return False
         # A stale candidate must not attribute a different session's text to this hit.
         if "session_id" in row and row["session_id"] != hit.get("session_id"):
@@ -3961,6 +4036,19 @@ class _LcmRecallStrictSelector:
                     or hit.get("content_offset") != start
                     or hit.get("snippet") != row["content"][start:min(end, start + _LCM_RECALL_SNIPPET_CHARS)]):
                 return False
+        elif entry.get("_lexical_query"):
+            match = _recall_match_span(row["content"], entry["_lexical_query"], self._expired)
+            if match is None and hit.get("_fact_phrase") and not self.timed_out:
+                # Recheck the cue on the same session-verified snapshot we deliver.
+                phrase = hit["_fact_phrase"]
+                match = _recall_match_span(row["content"], f'"{phrase}"', self._expired)
+            if self.timed_out or (match is None and entry["_fts_only"]):
+                return False
+            entry["_match"] = match
+            if match is not None:
+                offset = match[0] if match[1] > _LCM_RECALL_SNIPPET_CHARS else 0
+                hit["content_offset"] = offset
+                hit["snippet"] = row["content"][offset:offset + _LCM_RECALL_SNIPPET_CHARS]
         if hydratable:
             # Hydration cuts the delivered window out of this very row.
             return True
@@ -4033,6 +4121,8 @@ class _LcmRecallStrictSelector:
         entries whose rejection still applies under the current budget.
         """
         while self._cursor < len(self._ordered):
+            if self._expired():
+                break
             entry = self._ordered[self._cursor]
             self._examining = self._cursor
             self._cursor += 1
@@ -4080,6 +4170,11 @@ class _LcmRecallStrictSelector:
             self._admit(entry)
             return entry
         return None
+
+    def _expired(self) -> bool:
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            self.timed_out = True
+        return self.timed_out
 
     def take(self, target: int) -> list[dict[str, Any]]:
         """Top the live set up to ``target`` verified candidates.
@@ -4193,6 +4288,8 @@ def _lcm_recall_answer_ready_content(
             match_end = match_start + min(
                 max(1, len(query)), _LCM_RECALL_SNIPPET_CHARS
             )
+        if entry.get("_match"):
+            match_start, match_end = entry["_match"]
         window = _lcm_recall_content_window(
             content,
             match_start=match_start,
@@ -4313,6 +4410,16 @@ def _lcm_recall_scan_bounds(engine: "LCMEngine") -> dict[str, Any]:
     }
 
 
+def _recall_fact_phrases(summary: str) -> list[str]:
+    """Bounded ranking cues only: never publish generated text as a citation."""
+    words = re.findall(r"\w+", summary.casefold())
+    phrases = dict.fromkeys(
+        " ".join(group) for group in zip(words, words[1:], words[2:])
+        if len(set(group)) == 3
+    )
+    return list(phrases)[:64]
+
+
 def _lcm_recall_summary_source_hits(
     engine: "LCMEngine",
     nodes: list[tuple[Any, float]],
@@ -4341,7 +4448,7 @@ def _lcm_recall_summary_source_hits(
     non-evidence leads.
 
     Within each bounded source slice prefer an exact query match. Keep node
-    rank and stable store order otherwise: a semantic result need not share
+    rank and prefer shared fact phrases before stable store order. A semantic result need not share
     any literal term with the query.
     """
     def require_remaining(stage: str) -> float:
@@ -4407,10 +4514,22 @@ def _lcm_recall_summary_source_hits(
         rows = read_store.get_batch(list(sources)) if sources else {}
         literal = query.strip().casefold()
 
-        def source_order(store_id: int) -> tuple[int, bool]:
+        cues: dict[int, list[str]] = {}
+        anchors: dict[int, str] = {}
+
+        def source_order(store_id: int) -> tuple[int, bool, int]:
             require_remaining("source ranking")
-            content = rows.get(store_id, {}).get("content") or ""
-            return sources[store_id][0], literal not in content.casefold()
+            rank, _ = sources[store_id]
+            if rank not in cues:
+                cues[rank] = _recall_fact_phrases(nodes[rank][0].summary or "")
+            content = (rows.get(store_id, {}).get("content") or "").casefold()
+            support = 0
+            for phrase in cues[rank]:
+                require_remaining("source ranking")
+                if phrase in content:
+                    anchors.setdefault(store_id, phrase)
+                    support += 1
+            return rank, literal not in content, -support
 
         for store_id in sorted(sources, key=source_order):
             require_remaining("message shaping")
@@ -4429,6 +4548,7 @@ def _lcm_recall_summary_source_hits(
                 "role": row.get("role"),
                 "timestamp": row.get("timestamp") or 0,
                 "source_node_id": sources[store_id][1],
+                "_fact_phrase": anchors.get(store_id),
                 # The excerpt is the row's own prefix, so offset 0 is the truth
                 # here rather than the fabricated default a consumer would guess.
                 "content_offset": 0,
@@ -4853,6 +4973,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                     except TimeoutError:
                         timed_out = True
                         coverage["summary"] = "none"
+                        degraded_reasons.append("summary arm timed out")
                     except Exception as exc:  # noqa: BLE001
                         coverage["summary"] = "none"
                         degraded_reasons.append(f"summary arm failed: {exc}")
@@ -4881,6 +5002,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                     except TimeoutError:
                         timed_out = True
                         coverage["chunk"] = "none"
+                        degraded_reasons.append("chunk arm timed out")
                     except Exception as exc:  # noqa: BLE001
                         coverage["chunk"] = "none"
                         degraded_reasons.append(f"chunk arm failed: {exc}")
@@ -5016,11 +5138,16 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             else _LCM_RECALL_ANSWER_READY_EXPANDED_HIT_LIMIT
         )
         if reference_strict:
+            for entry in ordered:
+                # A vector source need not share literal terms with the query.
+                entry["_lexical_query"] = query
+                entry["_fts_only"] = set(entry["ranks"]) == {fts_arm_index}
             strict_selector = _LcmRecallStrictSelector(
                 ordered,
                 engine=engine,
                 per_session_limit=_LCM_RECALL_ANSWER_READY_PER_SESSION_LIMIT,
                 expanded_limit=expanded_limit,
+                deadline=deadline,
             )
             selected_entries = strict_selector.take(selection_limit)
             strict_rows = strict_selector.rows
@@ -5086,6 +5213,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 )
                 selected_entries.extend(_novel(more))
             selected_entries = selected_entries[:limit]
+        if reference_strict and strict_selector.timed_out:
+            timed_out = True
+            degraded_reasons.append("citation hydration timed out")
     else:
         selected_entries = ordered
         diversity_dropped = 0
@@ -5176,11 +5306,20 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             item["content_offset"], item["content_returned_chars"] = span
             if hydrated is not None:
                 item["snippet"] = hydrated["content"][:_LCM_RECALL_SNIPPET_CHARS]
-            item["expand_hint"] = _lcm_recall_excerpt_expand_hint(item)
+            # Expanded content retains its surrounding context and exact_ref.
+            # A late match gets a separate, verbatim preview and expand handle.
+            preview_offset = span[0]
+            if entry.get("_match"):
+                preview_offset = hit["content_offset"]
+                item["snippet"] = hit["snippet"]
+                item["snippet_offset"] = preview_offset
+            item["expand_hint"] = _lcm_recall_excerpt_expand_hint(
+                {**item, "content_offset": preview_offset}
+            )
             if "source_node_id" in hit:
                 item["source_node_id"] = hit["source_node_id"]
             item["citation"] = {
-                "tool": "lcm_expand", "store_id": item["store_id"], "content_offset": span[0],
+                "tool": "lcm_expand", "store_id": item["store_id"], "content_offset": preview_offset,
             }
         item_chars = len(json.dumps(item, ensure_ascii=False))
         if hits_out and response_chars + item_chars > _LCM_RECALL_RESPONSE_CHAR_CAP:

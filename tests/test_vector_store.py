@@ -403,6 +403,332 @@ def _seed_scan_corpus(dag, store, size, *, gold_vector, filler_vector):
     return gold
 
 
+def test_full_scan_reaches_best_vector_outside_recency_bound(tmp_path):
+    db_path = tmp_path / "full-scan.db"
+    dag = SummaryDAG(db_path)
+    store = VectorStore(db_path, bounded_scan_rows=1)
+    try:
+        oldest = _add_summary(dag, created_at=1.0)
+        newest = _add_summary(dag, created_at=2.0)
+        store.register_profile("full-scan", "local", 2)
+        _record_embedding(store, oldest, "summary", "full-scan", [1.0, 0.0])
+        _record_embedding(store, newest, "summary", "full-scan", [0.0, 1.0])
+
+        bounded = store.knn([1.0, 0.0], k=1, model="full-scan")
+        exhaustive = store.knn(
+            [1.0, 0.0],
+            k=1,
+            model="full-scan",
+            full_scan=True,
+        )
+
+        assert bounded.coverage == "bounded"
+        assert [row[0] for row in bounded] == [str(newest)]
+        assert exhaustive.coverage == "full"
+        assert exhaustive.reason is None
+        assert exhaustive.scanned == exhaustive.total == 2
+        assert [row[0] for row in exhaustive] == [str(oldest)]
+    finally:
+        store.close()
+        dag.close()
+
+
+def test_full_scan_reports_incomplete_coverage_when_vector_decode_fails(tmp_path):
+    db_path = tmp_path / "full-scan-malformed.db"
+    dag = SummaryDAG(db_path)
+    store = VectorStore(db_path, bounded_scan_rows=1)
+    try:
+        valid = _add_summary(dag, created_at=1.0)
+        malformed = _add_summary(dag, created_at=2.0)
+        store.register_profile("full-scan", "local", 2)
+        _record_embedding(store, valid, "summary", "full-scan", [1.0, 0.0])
+        _record_embedding(store, malformed, "summary", "full-scan", [0.0, 1.0])
+        store.connection.execute(
+            "UPDATE lcm_embedding_vectors SET vec = ? WHERE embedded_id = ?",
+            (sqlite3.Binary(b"\x00"), str(malformed)),
+        )
+
+        result = store.knn(
+            [1.0, 0.0],
+            k=2,
+            model="full-scan",
+            full_scan=True,
+        )
+
+        assert result.coverage == "bounded"
+        assert result.reason == "malformed_vectors_skipped"
+        assert result.scanned == 1
+        assert result.total == 2
+        assert [row[0] for row in result] == [str(valid)]
+    finally:
+        store.close()
+        dag.close()
+
+
+def test_full_scan_timeout_releases_read_snapshot(tmp_path, monkeypatch):
+    db_path = tmp_path / "full-scan-timeout.db"
+    dag = SummaryDAG(db_path)
+    store = VectorStore(db_path, bounded_scan_rows=1)
+    try:
+        node_id = _add_summary(dag, created_at=1.0)
+        store.register_profile("full-scan", "local", 2)
+        _record_embedding(store, node_id, "summary", "full-scan", [1.0, 0.0])
+        ticks = iter([0.0, 1.0])
+        monkeypatch.setattr(
+            vector_store_module.time, "monotonic", lambda: next(ticks, 1.0)
+        )
+
+        with pytest.raises(TimeoutError, match="deadline exhausted"):
+            store.knn(
+                [1.0, 0.0],
+                k=1,
+                model="full-scan",
+                full_scan=True,
+                deadline=0.5,
+            )
+        assert store.connection.in_transaction is False
+
+        monkeypatch.setattr(vector_store_module.time, "monotonic", lambda: 0.0)
+        recovered = store.knn(
+            [1.0, 0.0],
+            k=1,
+            model="full-scan",
+            full_scan=True,
+            deadline=1.0,
+        )
+        assert recovered.coverage == "full"
+        assert [row[0] for row in recovered] == [str(node_id)]
+    finally:
+        store.close()
+        dag.close()
+
+
+def test_full_scan_timeout_clears_progress_handler_before_rollback_and_refreshes(
+    tmp_path, monkeypatch
+):
+    """An expired progress handler must not interrupt read-snapshot cleanup."""
+    db_path = tmp_path / "full-scan-progress-timeout.db"
+    dag = SummaryDAG(db_path)
+    real_connect = sqlite3.connect
+
+    class InterruptingRollbackConnection(sqlite3.Connection):
+        progress_handler_active = False
+
+        def set_progress_handler(self, progress_handler, n):
+            self.progress_handler_active = progress_handler is not None
+            return super().set_progress_handler(progress_handler, n)
+
+        def rollback(self):
+            if self.progress_handler_active:
+                raise sqlite3.OperationalError("interrupted")
+            return super().rollback()
+
+    def tracked_connect(*args, **kwargs):
+        kwargs["factory"] = InterruptingRollbackConnection
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(vector_store_module.sqlite3, "connect", tracked_connect)
+    store = VectorStore(db_path, bounded_scan_rows=1)
+    try:
+        first = _add_summary(dag, created_at=1.0)
+        store.register_profile("full-scan", "local", 2)
+        _record_embedding(store, first, "summary", "full-scan", [1.0, 0.0])
+        store.connection.set_progress_handler(lambda: 0, 1000)
+        ticks = iter([0.0, 1.0])
+        monkeypatch.setattr(
+            vector_store_module.time, "monotonic", lambda: next(ticks, 1.0)
+        )
+
+        with pytest.raises(TimeoutError, match="deadline exhausted"):
+            store.knn(
+                [0.0, 1.0],
+                k=1,
+                model="full-scan",
+                full_scan=True,
+                deadline=0.5,
+            )
+        assert store.connection.in_transaction is False
+        assert store.connection.progress_handler_active is False
+
+        second = _add_summary(dag, created_at=2.0)
+        writer = VectorStore(db_path)
+        try:
+            _record_embedding(writer, second, "summary", "full-scan", [0.0, 1.0])
+        finally:
+            writer.close()
+
+        monkeypatch.setattr(vector_store_module.time, "monotonic", lambda: 0.0)
+        refreshed = store.knn(
+            [0.0, 1.0],
+            k=1,
+            model="full-scan",
+            full_scan=True,
+            deadline=1.0,
+        )
+        assert refreshed.coverage == "full"
+        assert [row[0] for row in refreshed] == [str(second)]
+        assert store.connection.in_transaction is False
+    finally:
+        store.close()
+        dag.close()
+
+
+def test_full_scan_exception_releases_owned_read_transaction(tmp_path, monkeypatch):
+    db_path = tmp_path / "full-scan-exception.db"
+    dag = SummaryDAG(db_path)
+    store = VectorStore(db_path, bounded_scan_rows=1)
+    try:
+        node_id = _add_summary(dag, created_at=1.0)
+        store.register_profile("full-scan", "local", 2)
+        _record_embedding(store, node_id, "summary", "full-scan", [1.0, 0.0])
+
+        def fail_decode(*_args, **_kwargs):
+            assert store.connection.in_transaction
+            raise RuntimeError("simulated decode failure")
+
+        monkeypatch.setattr(store, "_decode_stored_vec", fail_decode)
+        with pytest.raises(RuntimeError, match="simulated decode failure"):
+            store.knn(
+                [1.0, 0.0],
+                k=1,
+                model="full-scan",
+                full_scan=True,
+            )
+        assert store.connection.in_transaction is False
+    finally:
+        store.close()
+        dag.close()
+
+
+def test_full_scan_releases_preexisting_stale_read_transaction(tmp_path):
+    db_path = tmp_path / "full-scan-stale-transaction.db"
+    dag = SummaryDAG(db_path)
+    store = VectorStore(db_path, bounded_scan_rows=1)
+    try:
+        node_id = _add_summary(dag, created_at=1.0)
+        store.register_profile("full-scan", "local", 2)
+        _record_embedding(store, node_id, "summary", "full-scan", [1.0, 0.0])
+        store.connection.execute("BEGIN")
+        store.connection.execute("SELECT COUNT(*) FROM summary_nodes").fetchone()
+
+        result = store.knn(
+            [1.0, 0.0],
+            k=1,
+            model="full-scan",
+            full_scan=True,
+        )
+
+        assert result.coverage == "full"
+        assert store.connection.in_transaction is False
+    finally:
+        store.close()
+        dag.close()
+
+
+def test_later_sqlite_interrupt_preserves_completed_batch(tmp_path, monkeypatch):
+    path = tmp_path / "interrupt.db"
+    dag = SummaryDAG(path)
+    store = VectorStore(path, bounded_scan_rows=1)
+    try:
+        _seed_scan_corpus(dag, store, 3, gold_vector=[1.0, 0.0, 0.0], filler_vector=[0.0, 1.0, 0.0])
+        original = store._load_vectors_for_ids
+        completed = []
+        now = [0.0]
+
+        def load(*args, **kwargs):
+            if completed:
+                now[0] = 2.0
+                # Run enough VM steps for the real SQLite deadline handler to interrupt.
+                store.connection.execute("WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL "
+                                         "SELECT n+1 FROM seq WHERE n<5000) SELECT sum(n) FROM seq").fetchone()
+                pytest.fail("SQLite did not interrupt the second read")
+            rows = original(*args, **kwargs)
+            completed.extend(rows[1])
+            return rows
+
+        monkeypatch.setattr(store, "_load_vectors_for_ids", load)
+        monkeypatch.setattr(vector_store_module, "_monotonic", lambda: now[0])
+        result = store.knn([0.0, 1.0, 0.0], model="scan", full_scan=True, deadline=1.0)
+        assert now[0] == 2.0 and result.coverage == "bounded"
+        assert result.scanned == 1 and result.total is None
+        assert [row[0] for row in result] == [str(completed[0])]
+        assert not store.connection.in_transaction
+    finally:
+        store.close()
+        dag.close()
+
+
+def test_full_scan_uses_one_snapshot_across_batches(tmp_path, monkeypatch):
+    path = tmp_path / "snapshot.db"
+    dag = SummaryDAG(path)
+    store = VectorStore(path, bounded_scan_rows=1)
+    writer = VectorStore(path)
+    try:
+        gold = _seed_scan_corpus(
+            dag, store, 2, gold_vector=[1.0, 0.0, 0.0], filler_vector=[0.0, 1.0, 0.0]
+        )
+        original = store._load_vectors_for_ids
+        batches = []
+
+        def load(*args, **kwargs):
+            rows = original(*args, **kwargs)
+            batches.append(rows[1])
+            if len(batches) == 1:
+                writer.purge_embeddings_for_nodes([gold])
+            return rows
+
+        monkeypatch.setattr(store, "_load_vectors_for_ids", load)
+        result = store.knn([1.0, 0.0, 0.0], model="scan", full_scan=True,
+                           deadline=vector_store_module._monotonic() + 60)
+        assert len(batches) == 2
+        assert result[0][0] == str(gold)
+        assert not store.connection.in_transaction
+        refreshed = store.knn([1.0, 0.0, 0.0], model="scan", full_scan=True)
+        assert refreshed.total == 1
+        assert refreshed[0][0] != str(gold)
+    finally:
+        writer.close()
+        store.close()
+        dag.close()
+
+
+def test_pooled_vector_interrupt_becomes_timeout_and_store_recovers(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from hermes_lcm import retrieval_core
+
+    engine = SimpleNamespace(_store=SimpleNamespace(db_path=tmp_path / "pool.db"), _config=LCMConfig())
+    now = [0.0]
+    monkeypatch.setattr(retrieval_core, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    seen = []
+
+    def query(store):
+        seen.append(store)
+        if len(seen) == 1:
+            now[0] = 2.0
+        return store.connection.execute(
+            "WITH RECURSIVE t(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM t WHERE i<1000) "
+            "SELECT max(i) FROM t"
+        ).fetchone()[0]
+
+    def run(callback):
+        return retrieval_core._run_pooled_knn(
+            engine, vector_store_cls=VectorStore, scan_rows=1, deadline=1.0, query=callback
+        )
+
+    try:
+        with pytest.raises(TimeoutError, match="deadline exhausted") as error:
+            run(query)
+        assert error.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+        assert query(seen[0]) == 1000  # stale progress handler would interrupt this
+        now[0] = 0.0
+        assert run(query) == 1000
+        assert seen[0] is seen[-1]
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            run(lambda store: store.connection.execute("SELECT * FROM nonexistent"))
+    finally:
+        retrieval_core._reset_vector_store_pool()
+
+
 def test_full_scan_batches_the_whole_corpus_and_reaches_the_oldest(tmp_path):
     """F31 §2: with full_scan the bound is a BATCH SIZE, not a recency window.
 

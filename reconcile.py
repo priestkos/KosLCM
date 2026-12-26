@@ -73,6 +73,7 @@ class ReconcileMixin:
                 return
             receipt = {"session": self._session_id, "frontier": self._last_compacted_store_id,
                        "count": len(messages), "view": self._view_digest(messages), "splice": splice,
+                       "body": self._view_digest(messages[1:]),
                        "prompt": prompts[0]["store_id"], "end": last["store_id"],
                        "boundary": self._view_digest([prompts[0], last])}
             self._store.write_metadata_json([f"retained_view_v1:{self._conversation_id}"],
@@ -80,7 +81,7 @@ class ReconcileMixin:
         except (sqlite3.Error, IndexError, TypeError, ValueError):
             logger.debug("LCM could not save retained view", exc_info=True)
 
-    def _retained_view(self, messages):
+    def _retained_view(self, messages, *, raw_anchor=False, allow_changed_system=False):
         if (len(messages) < 2 or messages[0].get("role") != "system"
                 or messages[1].get("role") != "user"):
             return None
@@ -92,26 +93,68 @@ class ReconcileMixin:
             if any(type(proof[k]) is not int for k in ("count", "splice", "prompt", "end")):
                 return None
             count = proof["count"]
-            if not 2 <= count <= len(messages) or self._view_digest(messages[:count]) != proof["view"]:
+            proof.pop("changed_system", None)
+            if raw_anchor:
+                # A host can restore just the original system and sole prompt.
+                # Never give this shorter proof the assembled view's splice.
+                if count < 2 or not 0 < proof["prompt"] <= self._last_compacted_store_id:
+                    return None
+                head = self._store.replay_rows(self._session_id, self._conversation_id, limit=2)
+                if (len(head) != 2 or head[1]["store_id"] != proof["prompt"]
+                        or any(self._message_replay_identity(row, stored_row=True)
+                               != self._message_replay_identity(msg) for row, msg in zip(head, messages))):
+                    return None
+                proof = {**proof, "count": 2, "splice": 0}
+            elif not 2 <= count <= len(messages):
                 return None
-            rows = [self._store.get(proof[k]) for k in ("prompt", "end")]
-            if not all(rows) or self._view_digest(rows) != proof["boundary"]:
-                return None
+            elif self._view_digest(messages[:count]) != proof["view"]:
+                # A single matching user is ambiguous. Require the complete
+                # emitted body, including at least one more turn.
+                if (not allow_changed_system or count < 3
+                        or self._view_digest(messages[1:count]) != proof.get("body")):
+                    return None
+                proof = {**proof, "changed_system": True}
+            rows = []
+            for key in ("prompt", "end"):
+                scoped = self._store.replay_rows(self._session_id, self._conversation_id,
+                                                 after=proof[key] - 1, limit=1)
+                if not scoped or scoped[0]["store_id"] != proof[key]:
+                    return None
+                rows.append(scoped[0])
+            if self._view_digest(rows) != proof["boundary"]:
+                # replay_rows admits blank legacy rows only in an unambiguous
+                # session. Rebind only that field; the entire row must match.
+                if not self._conversation_id or any(row.get("conversation_id") for row in rows):
+                    return None
+                rebound = [{**row, "conversation_id": self._conversation_id} for row in rows]
+                if self._view_digest(rebound) != proof["boundary"]:
+                    return None
             return proof
         except (sqlite3.Error, KeyError, TypeError, ValueError, OverflowError):
             logger.debug("LCM could not verify retained view", exc_info=True)
             return None
 
-    def _retained_cursor(self, messages, proof, session_count: int) -> int:
+    def _retained_cursor(self, messages, proof, session_count: int, *, changed_system=False) -> tuple[int, bool]:
         # Only rows written *after* assembly can pay for a replayed suffix.
         # A new turn equal to the old tail is still a new occurrence.
         count = cursor = proof["count"]
+        persist_system = changed_system
         rows = self._store.replay_rows(
-            self._session_id, self._conversation_id, after=proof["end"], limit=len(messages) - count,
+            self._session_id, self._conversation_id, after=proof["end"],
+            limit=len(messages) - count + int(changed_system),
         )
-        for row, msg in zip(rows, messages[count:]):
-            if (row.get("conversation_id") != self._conversation_id
-                    or self._message_replay_identity(row, stored_row=True) != self._message_replay_identity(msg)):
+        for row in rows:
+            # replay_rows admits blank legacy IDs only for an unambiguous scoped
+            # session. An unscoped caller must still reject another chat's rows.
+            if not self._conversation_id and row.get("conversation_id") != self._conversation_id:
+                break
+            identity = self._message_replay_identity(row, stored_row=True)
+            # The replacement can follow a suffix already durable at rebind.
+            # Consume it only once and never search beyond a mismatch.
+            if persist_system and identity == self._message_replay_identity(messages[0]):
+                persist_system = False
+                continue
+            if cursor >= len(messages) or identity != self._message_replay_identity(messages[cursor]):
                 break
             cursor += 1
         reason = "replayed durable assembled active context"
@@ -120,7 +163,7 @@ class ReconcileMixin:
         self._record_ingest_reconciliation(action="advanced cursor", reason=reason, cursor=cursor,
                                            incoming=len(messages), session_count=session_count,
                                            stored_tail_count=len(rows))
-        return cursor
+        return cursor, persist_system
 
     @staticmethod
     def _canonicalize_tool_call_identity_value(value: Any) -> Any:
@@ -871,13 +914,30 @@ class ReconcileMixin:
             return False
         return stored_head[: len(incoming_identities)] == incoming_identities
 
+    def _system_before_lcm_note(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        if message.get("role") != "system":
+            return None
+        value = message.get("content")
+        note = self._append_lcm_note_to_content("")
+        if isinstance(value, str) and value.startswith("[") and note.lstrip() in value:
+            # Some hosts return canonical JSON parts. Ingest still checks the scoped head.
+            try:
+                value = self._identity_content_for_active_cleanup(value)
+            except RecursionError:
+                return None
+        if isinstance(value, list) and value[-1:] == self._append_lcm_note_to_content([]):
+            return {**message, "content": value[:-1]}
+        if isinstance(value, str) and value.endswith(note):
+            return {**message, "content": value.removesuffix(note)}
+        return None
+
     def _reconcile_ingest_cursor_from_store(self, messages: List[Dict[str, Any]]) -> int:
         """Infer the in-memory cursor for an existing session after process restart."""
         if not self._session_id or not messages:
             return 0
 
         try:
-            session_count = self._store.get_session_count(self._session_id)
+            session_count = self._store.replay_count(self._session_id, self._conversation_id)
         except Exception as exc:  # pragma: no cover - defensive only
             logger.debug("LCM ingest cursor reconciliation count failed: %s", exc)
             return 0
@@ -913,7 +973,20 @@ class ReconcileMixin:
 
         proof = self._retained_view(messages)
         if proof is not None:
-            return self._retained_cursor(messages, proof, session_count)
+            return self._retained_cursor(messages, proof, session_count)[0]
+
+        # The note alone is not evidence that the host system message is old.
+        # Check once here, not on every candidate in the tail matcher.
+        original = self._system_before_lcm_note(messages[0])
+        if original is not None:
+            head = self._store.replay_rows(self._session_id, self._conversation_id, limit=1)
+            if (not head or self._message_replay_identity(head[0], stored_row=True)
+                    != self._message_replay_identity(original)):
+                self._record_ingest_reconciliation(
+                    action="persisted batch", reason="unverified annotated system", cursor=0,
+                    incoming=len(messages), session_count=session_count, stored_tail_count=0,
+                )
+                return 0
 
         tail_limit = min(max(len(messages) * 4, 64), session_count)
         stored_rows = self._store.replay_rows(self._session_id, self._conversation_id,
@@ -977,6 +1050,10 @@ class ReconcileMixin:
                 reason,
             )
             return cursor
+
+        proof = self._retained_view(messages, raw_anchor=True)
+        if proof is not None:
+            return self._retained_cursor(messages, proof, session_count)[0]
 
         incoming_identities = self._effective_replay_identities(messages)
         stored_head_rows = self._store.replay_rows(self._session_id, self._conversation_id, limit=tail_limit)

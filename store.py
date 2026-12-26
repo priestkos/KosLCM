@@ -996,8 +996,8 @@ class MessageStore:
         rows = list(reversed(prior)) + list(following)
         return [self._row_to_dict(row) for row in rows]
 
-    def replay_rows(self, session_id: str, conversation_id: str, *, limit: int,
-                    newest: bool = False, prompts: bool = False, after: int = 0) -> list[dict[str, Any]]:
+    @staticmethod
+    def _replay_scope(session_id: str, conversation_id: str, after: int):
         """Keep legacy lineage after the first scoped append unless another chat shares the session."""
         where = ["session_id = ?", "store_id > ?"]
         args = [session_id, after]
@@ -1008,6 +1008,17 @@ class MessageStore:
                         AND TRIM(COALESCE(conversation_id, '')) <> ''
                 )))""")
             args.extend([conversation_id, session_id, conversation_id])
+        return where, args
+
+    def replay_count(self, session_id: str, conversation_id: str) -> int:
+        where, args = self._replay_scope(session_id, conversation_id, 0)
+        return self._conn.execute(
+            f"SELECT COUNT(*) FROM messages WHERE {' AND '.join(where)}", args,
+        ).fetchone()[0]
+
+    def replay_rows(self, session_id: str, conversation_id: str, *, limit: int,
+                    newest: bool = False, prompts: bool = False, after: int = 0) -> list[dict[str, Any]]:
+        where, args = self._replay_scope(session_id, conversation_id, after)
         if prompts:
             where.append("role = 'user' AND TRIM(COALESCE(content, '')) <> ''")
         order = "DESC" if newest else "ASC"

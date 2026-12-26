@@ -4956,10 +4956,18 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         role = str(msg.get("role") or "")
         content = normalize_content_value(msg.get("content")) or ""
         if role == "system":
-            return (
-                "[Note: This conversation uses Lossless Context Management (LCM)." in content
-                and "Earlier turns have been compacted into hierarchical summaries below." in content
-            )
+            if "[Note: This conversation uses Lossless Context Management (LCM)." not in content:
+                return False
+            # Older hosts carried only this short marker, even without a
+            # stored system row. Current notes must match their raw source.
+            legacy = ("[Note: This conversation uses Lossless Context Management (LCM). "
+                      "Earlier turns have been compacted into hierarchical summaries below.]")
+            if content == legacy or content.endswith("\n\n" + legacy):
+                return True
+            return self._system_before_lcm_note(msg) is not None
+        if role == "assistant" and msg.get("tool_calls"):
+            # An assembled summary can share a turn with a real call.
+            return False
         if content.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX):
             return True
         if "[Expand for details:" not in content:
@@ -5628,6 +5636,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             ignored_messages=ignored_original_messages,
         )
         restored_prefix = None
+        replayed_body_end = 0
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = [
                 original_msg
@@ -5657,6 +5666,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                                                    cursor=cursor, incoming=n,
                                                    session_count=self._store.get_session_count(self._session_id),
                                                    stored_tail_count=cursor - 1)
+            elif ((proof := self._retained_view(reconcile_messages, allow_changed_system=True))
+                  and proof.get("changed_system")):
+                # Keep this exception local to the cold ingest. Only the body
+                # is witnessed until the replacement system has been stored.
+                replayed_body_end, persist_system = self._retained_cursor(
+                    reconcile_messages, proof, self._store.replay_count(self._session_id, self._conversation_id),
+                    changed_system=True,
+                )
+                self._ingest_cursor = 0 if persist_system else replayed_body_end
             else:
                 self._ingest_cursor = self._reconcile_ingest_cursor_from_store(reconcile_messages)
             self._ingest_cursor_needs_reconcile = False
@@ -5772,6 +5790,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
             for offset, (original_msg, replay_msg) in enumerate(zip(original_new_messages, new_messages)):
                 absolute_idx = cursor + offset
+                if 0 < absolute_idx < replayed_body_end:
+                    continue
                 replay_text = text_content_for_pattern_matching(replay_msg.get("content")) or ""
                 original_text = text_content_for_pattern_matching(original_msg.get("content")) or ""
                 volatile_placeholder = self._is_volatile_ignored_quarantine_placeholder(
@@ -7251,6 +7271,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     if _save_assembly is not None:
                         nodes_by_part[summary_parts[-1]] = node
 
+        if preserve_leading_user and len(result) == 2:
+            # A prompt quoting an exact local rendering is already visible.
+            summary_parts = [part for part in summary_parts if part != result[1].get("content")]
         summary_message = None
         if summary_parts:
             selected_parts = summary_parts
