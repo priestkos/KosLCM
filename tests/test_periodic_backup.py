@@ -232,6 +232,61 @@ def test_n1_different_root_rebind_suspends_source_and_never_readmits(tmp_path, m
     engine.shutdown()
 
 
+def test_root_pin_survives_shared_leases_and_draining_worker(tmp_path, monkeypatch):
+    entered, exit_worker, _ = _blocking_worker(monkeypatch, ignore_cancel=True)
+    config, home, root = _config(tmp_path)
+    pin_root = pb._pin_root
+    released = []
+
+    def trace_pin(candidate, pin):
+        pin_root(candidate, pin)
+        pin.callback(released.append, candidate)
+
+    monkeypatch.setattr(pb, "_pin_root", trace_pin)
+    engine = LCMEngine(config=config, hermes_home=str(home))
+    assert entered.wait(2)
+    key = _snapshot(engine).source_key
+    first = pb._SOURCES[key].candidate
+    try:
+        (root / "payload").write_bytes(b"new content")
+        registration, extra = pb.acquire_backup_lease(engine)
+        assert registration.status == "active" and extra is not None
+        pb.release_backup_lease(extra)
+        engine.shutdown()
+        assert len(released) == 1 and released[0] is not first
+    finally:
+        exit_worker.set()
+        engine.shutdown()
+    pb._reset_registry_for_tests()
+    assert len(released) == 2 and released[1] is first
+
+
+def test_replaced_root_after_candidate_validation_suspends_owner(tmp_path, monkeypatch):
+    entered, exit_worker, _ = _blocking_worker(monkeypatch)
+    config, home, root = _config(tmp_path)
+    engine = LCMEngine(config=config, hermes_home=str(home))
+    assert entered.wait(2)
+    build = pb.build_backup_candidate
+    moved = root.with_name("original-root")
+
+    def swap_after_validation(owner):
+        candidate = build(owner)
+        root.rename(moved)
+        _private_dir(root)
+        assert not root.samefile(moved)
+        return candidate
+
+    monkeypatch.setattr(pb, "build_backup_candidate", swap_after_validation)
+    try:
+        registration, handle = pb.acquire_backup_lease(engine)
+        assert moved.is_dir()
+        assert registration.status == "suspended"
+        assert handle is None
+    finally:
+        exit_worker.set()
+        engine.shutdown()
+
+
 def test_r1_deleted_recreated_root_does_not_restore_authority(tmp_path, monkeypatch):
     entered, exit_worker, _calls = _blocking_worker(monkeypatch, ignore_cancel=True)
     config, home, root = _config(tmp_path)
@@ -240,6 +295,10 @@ def test_r1_deleted_recreated_root_does_not_restore_authority(tmp_path, monkeypa
     old_observation = _snapshot(engine).root_observation
     shutil.rmtree(root)
     _private_dir(root)
+    if sys.platform == "linux":
+        # The live source must keep the unlinked inode from being recycled.
+        replacement = root.stat()
+        assert (replacement.st_dev, replacement.st_ino) != old_observation
 
     registration, handle = pb.acquire_backup_lease(engine)
     assert registration.status == "suspended"

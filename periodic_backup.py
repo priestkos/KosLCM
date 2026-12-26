@@ -17,7 +17,7 @@ import stat
 import threading
 import time
 import uuid
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal, cast
@@ -122,6 +122,7 @@ class BackupSnapshot:
 @dataclass
 class _BackupSource:
     candidate: BackupCandidate
+    root_pin: ExitStack
     state: str = "ACTIVE"
     root_continuity: str = "continuous"
     epoch: int = 0
@@ -428,6 +429,10 @@ def _worker_finished(
     """
 
 
+def _retire_source_locked(source_key: str) -> None:
+    _SOURCES.pop(source_key).root_pin.close()
+
+
 def _finalize_joined_worker_locked(
     source_key: str,
     source: _BackupSource,
@@ -441,7 +446,7 @@ def _finalize_joined_worker_locked(
     if source.watcher is not None and not source.watcher.is_alive():
         source.watcher = None
     if not source.leases:
-        _SOURCES.pop(source_key, None)
+        _retire_source_locked(source_key)
         return True
     if source.state == "STOPPING":
         _start_worker_locked(source, successor=True)
@@ -500,7 +505,7 @@ def _watch_worker_exit(source_key: str, old_worker: threading.Thread) -> None:
             # SUSPENDED and ERROR are terminal until exact leases drain.
             return
         else:
-            _SOURCES.pop(source_key, None)
+            _retire_source_locked(source_key)
 
 
 def _suspend_locked(source: _BackupSource, reason: str) -> None:
@@ -513,11 +518,35 @@ def _suspend_locked(source: _BackupSource, reason: str) -> None:
     source.cancel.set()
 
 
+def _pin_root(candidate: BackupCandidate, pin: ExitStack) -> None:
+    try:
+        if os.name == "nt":
+            current = candidate.root_path.lstat()
+        else:
+            # Keep the original inode allocated until the last worker and lease drain.
+            fd = os.open(candidate.root_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            pin.callback(os.close, fd)
+            current = os.fstat(fd)
+    except OSError as exc:
+        raise BackupConfigurationError("unsafe_root", source_key=candidate.source_key) from exc
+    if (_redirect(current) or not stat.S_ISDIR(current.st_mode)
+            or (current.st_dev, current.st_ino) != candidate.root_observation):
+        raise BackupConfigurationError("root_discontinuity", source_key=candidate.source_key)
+
+
 def acquire_backup_lease(engine: Any) -> tuple[Registration, LeaseHandle | None]:
     """Acquire one exact lease and return presentation and authority separately."""
 
+    with ExitStack() as pin:
+        return _acquire_backup_lease(engine, pin)
+
+
+def _acquire_backup_lease(engine: Any, pin: ExitStack) -> tuple[Registration, LeaseHandle | None]:
     try:
-        built = build_backup_candidate(engine)
+        candidate = build_backup_candidate(engine)
+        if isinstance(candidate, Registration):
+            return candidate, None
+        _pin_root(candidate, pin)
     except BackupConfigurationError as exc:
         if exc.source_key:
             with _REGISTRY_LOCK:
@@ -527,10 +556,6 @@ def acquire_backup_lease(engine: Any) -> tuple[Registration, LeaseHandle | None]
                     return _registration_for(source), None
         return Registration("error", exc.reason), None
 
-    if isinstance(built, Registration):
-        return built, None
-
-    candidate = built
     _join_exited_worker(candidate.source_key)
     with _REGISTRY_LOCK:
         source = _SOURCES.get(candidate.source_key)
@@ -564,7 +589,7 @@ def acquire_backup_lease(engine: Any) -> tuple[Registration, LeaseHandle | None]
             return _registration_for(source), lease
 
         lease = LeaseHandle(candidate.source_key, uuid.uuid4().hex)
-        source = _BackupSource(candidate=candidate, leases={lease.lease_id: lease})
+        source = _BackupSource(candidate=candidate, root_pin=pin.pop_all(), leases={lease.lease_id: lease})
         _SOURCES[candidate.source_key] = source
         if not _start_worker_locked(source):
             return _registration_for(source), lease
@@ -590,7 +615,7 @@ def release_backup_lease(handle: LeaseHandle | None) -> None:
                 source.state = "STOPPING"
             _start_watcher_locked(source, worker)
         else:
-            _SOURCES.pop(handle.source_key, None)
+            _retire_source_locked(handle.source_key)
 
 
 def periodic_backup_source_status(source_key: str) -> dict[str, Any] | None:
