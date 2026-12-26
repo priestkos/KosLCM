@@ -590,6 +590,10 @@ def recover_hermes_persisted_output_with_file_stat(text: str | None) -> tuple[st
     if recovered_with_stat is None:
         return None
     recovered, file_stat = recovered_with_stat
+    # Windows text writers translate LF to CRLF after counting characters.
+    # Prefer the literal bytes when the host counted CRLF itself.
+    if os.name == "nt" and len(recovered) != expected_chars:
+        recovered = recovered.replace("\r\n", "\n")
     if len(recovered) != expected_chars:
         return None
     preview_prefix = _persisted_output_preview_prefix(text)

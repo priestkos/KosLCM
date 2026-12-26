@@ -527,7 +527,18 @@ def _marker_file_not_newer_than_payload(marker: Dict[str, Any], payload: Dict[st
     if not source_path or created_at is None:
         return False
     try:
-        current_stat = Path(str(source_path)).stat()
+        path = Path(str(source_path))
+        current_stat = path.stat()
+        if os.name == "nt":
+            # Windows path stat can report birth time for ctime. Ingestion
+            # records handle change time, so compare using the same API.
+            if not stat.S_ISREG(current_stat.st_mode) or _is_symlink_or_reparse_point(path.lstat()):
+                return False
+            with path.open("rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if not os.path.samestat(current_stat, opened):
+                    return False
+                current_stat = opened
         marker_size = marker.get("file_size")
         marker_mtime_ns = marker.get("file_mtime_ns")
         marker_ctime_ns = marker.get("file_ctime_ns")
