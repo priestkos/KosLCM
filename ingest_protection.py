@@ -119,7 +119,7 @@ _EXTERNALIZED_PAYLOAD_PLACEHOLDER_RE = re.compile(
 )
 _SOURCE_LITERAL_ASSIGNMENT_RE = re.compile(
     r"^\s*(?:(?:\d+[|:])|(?:[+-](?![+-])))?\s*"
-    r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\r\n]+\])?\s*=\s*(?:[rubf]{0,2})?[\"']\s*$",
+    r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\r\n]+\])?(?:\s*:\s*str)?\s*=\s*(?:[rubf]{0,2})?[\"']\s*$",
     re.IGNORECASE,
 )
 _SOURCE_LITERAL_LINE_RE = re.compile(

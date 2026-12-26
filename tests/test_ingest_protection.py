@@ -2104,7 +2104,8 @@ def test_externalized_payload_integrity_scan_reports_missing_and_unreferenced_re
     assert "not-counted.json" not in encoded
 
 
-def test_externalized_payload_integrity_scan_ignores_incidental_source_excerpts(tmp_path):
+@pytest.mark.parametrize("fixture_ref", ["inc-tool-colon.json", "20260708T120000Z-tool-call-{slot}.json"])
+def test_externalized_payload_integrity_scan_ignores_incidental_source_excerpts(tmp_path, fixture_ref):
     engine = _engine(tmp_path)
     storage_dir = tmp_path / "externalized"
     storage_dir.mkdir()
@@ -2116,7 +2117,7 @@ def test_externalized_payload_integrity_scan_ignores_incidental_source_excerpts(
         "docs-placeholder.json",
         "foreign_payload_ref.json",
         "tool-result.json",
-        "inc-tool-colon.json",
+        fixture_ref,
     )
     for ref in (present_ref, braced_ref, orphan_ref, *incidental_existing_refs):
         (storage_dir / ref).write_text(json.dumps({"content": "fixture payload"}))
@@ -2161,6 +2162,10 @@ def test_externalized_payload_integrity_scan_ignores_incidental_source_excerpts(
             (
                 'recovery ticket: "[Externalized tool output: '
                 f'tool_call_id=call-braced; chars=1; ref={braced_ref}]"'
+            ),
+            (
+                'fixture_source: str = "[Externalized tool output: tool_call_id=call-{slot}; '
+                'chars=1; ref=20260708T120000Z-tool-call-{slot}.json]"'
             ),
         ]
     )
