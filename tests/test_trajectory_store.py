@@ -447,7 +447,7 @@ def test_query_text_is_a_bounded_exact_excerpt_and_ref_hydrates_full_state(tmp_p
         store.close()
 
 
-def test_asset_missing_outside_root_and_symlink_escape_fail_closed(tmp_path: Path):
+def test_asset_missing_outside_root_and_symlink_escape_fail_closed(tmp_path: Path, request):
     db_path = tmp_path / "lcm.db"
     asset_root = tmp_path / "assets"
     asset_root.mkdir()
@@ -488,7 +488,20 @@ def test_asset_missing_outside_root_and_symlink_escape_fail_closed(tmp_path: Pat
             )
 
         escaped_link = asset_root / "escaped.png"
-        escaped_link.symlink_to(outside)
+        try:
+            escaped_link.symlink_to(outside)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            import _winapi
+            destination = tmp_path / "external-assets"
+            destination.mkdir()
+            outside = outside.rename(destination / outside.name)
+            junction = asset_root / "redirect"
+            _winapi.CreateJunction(str(destination), str(junction))
+            request.addfinalizer(junction.rmdir)
+            escaped_link = junction / outside.name
+            assert escaped_link.samefile(outside)
         escaped_state = TrajectoryState(
             **{**source.states[1].__dict__, "screenshot_path": escaped_link}
         )
