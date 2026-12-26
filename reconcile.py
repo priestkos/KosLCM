@@ -936,6 +936,20 @@ class ReconcileMixin:
             session_count=len(stored_tail),
             raw_session_count=session_count,
         )
+        # A host-only system prompt can precede an otherwise complete raw
+        # transcript. Require the entire durable sequence, never a short tail,
+        # and retain the normal persisted-marker and identity checks.
+        if (not cursor and len(messages) > session_count > 1
+                and len(stored_tail) == session_count
+                and messages[0].get("role") == "system"
+                and stored_tail[0][0] != "system"):
+            matched = self._find_reconciled_cursor_for_store_tail(
+                messages[1:session_count + 1], stored_tail,
+                stored_tail_rows=stored_tail_rows, allow_empty_prefix=False,
+                session_count=session_count, raw_session_count=session_count,
+            )
+            if matched == session_count:
+                cursor = matched + 1
         if cursor is not None and cursor > 0:
             reason = (
                 "skipped scaffold-only prefix"

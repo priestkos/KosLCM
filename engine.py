@@ -7821,6 +7821,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # advanced is the bootstrap signal for the next process start,
         # where _bind_lifecycle_state will read it into the marker
         # against a freshly-built active context.
+        # The host can rotate a pre-populated store before our first ingest.
+        # Verify its next snapshot against raw history rather than replaying it.
+        if self._ingest_cursor == 0:
+            self._ingest_cursor_needs_reconcile = True
         result["applied_frontier_store_id"] = persisted_frontier
         return result
 
