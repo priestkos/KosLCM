@@ -80,7 +80,7 @@ class ReconcileMixin:
         except (sqlite3.Error, IndexError, TypeError, ValueError):
             logger.debug("LCM could not save retained view", exc_info=True)
 
-    def _retained_view(self, messages):
+    def _retained_view(self, messages, *, raw_anchor=False):
         if (len(messages) < 2 or messages[0].get("role") != "system"
                 or messages[1].get("role") != "user"):
             return None
@@ -92,7 +92,18 @@ class ReconcileMixin:
             if any(type(proof[k]) is not int for k in ("count", "splice", "prompt", "end")):
                 return None
             count = proof["count"]
-            if not 2 <= count <= len(messages) or self._view_digest(messages[:count]) != proof["view"]:
+            if raw_anchor:
+                # A host can restore just the original system and sole prompt.
+                # Never give this shorter proof the assembled view's splice.
+                if not 2 <= count or not 0 < proof["prompt"] <= self._last_compacted_store_id:
+                    return None
+                head = self._store.replay_rows(self._session_id, self._conversation_id, limit=2)
+                if (len(head) != 2 or head[1]["store_id"] != proof["prompt"]
+                        or any(self._message_replay_identity(row, stored_row=True)
+                               != self._message_replay_identity(msg) for row, msg in zip(head, messages))):
+                    return None
+                proof = {**proof, "count": 2, "splice": 0}
+            elif not 2 <= count <= len(messages) or self._view_digest(messages[:count]) != proof["view"]:
                 return None
             rows = [self._store.get(proof[k]) for k in ("prompt", "end")]
             if not all(rows) or self._view_digest(rows) != proof["boundary"]:
@@ -877,7 +888,7 @@ class ReconcileMixin:
             return 0
 
         try:
-            session_count = self._store.get_session_count(self._session_id)
+            session_count = self._store.replay_count(self._session_id, self._conversation_id)
         except Exception as exc:  # pragma: no cover - defensive only
             logger.debug("LCM ingest cursor reconciliation count failed: %s", exc)
             return 0
@@ -977,6 +988,10 @@ class ReconcileMixin:
                 reason,
             )
             return cursor
+
+        proof = self._retained_view(messages, raw_anchor=True)
+        if proof is not None:
+            return self._retained_cursor(messages, proof, session_count)
 
         incoming_identities = self._effective_replay_identities(messages)
         stored_head_rows = self._store.replay_rows(self._session_id, self._conversation_id, limit=tail_limit)
