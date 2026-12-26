@@ -998,13 +998,14 @@ class MessageStore:
 
     def replay_rows(self, session_id: str, conversation_id: str, *, limit: int,
                     newest: bool = False, prompts: bool = False, after: int = 0) -> list[dict[str, Any]]:
-        """Bound replay evidence to one chat. Legacy rows are a fallback, never a union."""
+        """Keep legacy lineage after the first scoped append unless another chat shares the session."""
         where = ["session_id = ?", "store_id > ?"]
         args = [session_id, after]
         if conversation_id:
             where.append("""(conversation_id = ? OR (
                 TRIM(COALESCE(conversation_id, '')) = '' AND NOT EXISTS (
-                    SELECT 1 FROM messages WHERE session_id = ? AND conversation_id = ?
+                    SELECT 1 FROM messages WHERE session_id = ? AND conversation_id <> ?
+                        AND TRIM(COALESCE(conversation_id, '')) <> ''
                 )))""")
             args.extend([conversation_id, session_id, conversation_id])
         if prompts:

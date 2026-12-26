@@ -6983,8 +6983,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 rows = self._prompt_rows()
             except sqlite3.Error:
                 return None
-            if (len(rows) > 1 and self._message_replay_identity(message)
-                    != self._message_replay_identity(rows[-1], stored_row=True)):
+            latest = next((row for row in reversed(rows)
+                           if not self._is_preserved_todo_context_message(row)), None)
+            if rows and (latest is None or self._message_replay_identity(message)
+                         != self._message_replay_identity(latest, stored_row=True)):
                 return None
             return self._build_preserved_objective_summary_part(message)
         return None
