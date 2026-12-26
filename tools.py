@@ -4307,6 +4307,7 @@ def _lcm_recall_summary_source_hits(
     engine: "LCMEngine",
     nodes: list[tuple[Any, float]],
     *,
+    query: str = "",
     current: str | None,
     candidate_limit: int,
     lead_limit: int,
@@ -4329,11 +4330,9 @@ def _lcm_recall_summary_source_hits(
     inheriting the node's slot. The node handles come back separately as
     non-evidence leads.
 
-    Bounded fan-out: within a node there is no per-message relevance signal (that
-    is what the FTS and chunk arms are for), so a deterministic ``store_id``-
-    ordered slice per node is taken and the arm stays inside its candidate
-    budget. The purpose is to make the SESSION reachable with citable evidence,
-    not to rank inside it.
+    Within each bounded source slice prefer an exact query match. Keep node
+    rank and stable store order otherwise: a semantic result need not share
+    any literal term with the query.
     """
     def require_remaining(stage: str) -> float:
         remaining = deadline - time.monotonic()
@@ -4370,9 +4369,8 @@ def _lcm_recall_summary_source_hits(
         read_dag._db_lock = threading.RLock()
 
         leads: list[dict[str, Any]] = []
-        ordered_ids: list[int] = []
-        seen: set[int] = set()
-        for node, _score in nodes:
+        sources: dict[int, tuple[int, int]] = {}
+        for rank, (node, _score) in enumerate(nodes):
             require_remaining("lineage traversal")
             if len(leads) < max(0, lead_limit):
                 lead: dict[str, Any] = {
@@ -4385,22 +4383,26 @@ def _lcm_recall_summary_source_hits(
                 if hint:
                     lead["expand_hint"] = hint
                 leads.append(lead)
-            if len(ordered_ids) >= candidate_limit:
+            if len(sources) >= candidate_limit:
                 continue
             for store_id in read_dag.source_message_ids(
                 node.node_id, limit=_LCM_RECALL_SUMMARY_SOURCE_PER_NODE
             ):
-                if store_id in seen:
-                    continue
-                seen.add(store_id)
-                ordered_ids.append(store_id)
+                sources.setdefault(store_id, (rank, node.node_id))
+                if len(sources) >= candidate_limit:
+                    break
         require_remaining("message hydration")
 
         hits: list[dict[str, Any]] = []
-        rows = (
-            read_store.get_batch(ordered_ids[:candidate_limit]) if ordered_ids else {}
-        )
-        for store_id in ordered_ids[:candidate_limit]:
+        rows = read_store.get_batch(list(sources)) if sources else {}
+        literal = query.strip().casefold()
+
+        def source_order(store_id: int) -> tuple[int, bool]:
+            require_remaining("source ranking")
+            content = rows.get(store_id, {}).get("content") or ""
+            return sources[store_id][0], literal not in content.casefold()
+
+        for store_id in sorted(sources, key=source_order):
             require_remaining("message shaping")
             row = rows.get(store_id)
             if row is None:
@@ -4416,6 +4418,7 @@ def _lcm_recall_summary_source_hits(
                 "source": row.get("source") or "",
                 "role": row.get("role"),
                 "timestamp": row.get("timestamp") or 0,
+                "source_node_id": sources[store_id][1],
                 # The excerpt is the row's own prefix, so offset 0 is the truth
                 # here rather than the fabricated default a consumer would guess.
                 "content_offset": 0,
@@ -4442,6 +4445,7 @@ def _lcm_recall_summary_arm(
     candidate_limit: int,
     lead_limit: int,
     deadline: float,
+    query: str = "",
     reference_strict: bool = False,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]]]:
     """Summary KNN arm: embedded summaries across ALL sessions (no filter)."""
@@ -4482,6 +4486,7 @@ def _lcm_recall_summary_arm(
         source_hits, leads = _lcm_recall_summary_source_hits(
             engine,
             nodes,
+            query=query,
             current=current,
             candidate_limit=candidate_limit,
             lead_limit=lead_limit,
@@ -4819,6 +4824,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                             provider=provider,
                             candidate_limit=candidate_limit,
                             lead_limit=limit,
+                            query=query,
                             deadline=deadline,
                             reference_strict=reference_strict,
                         )
@@ -5161,6 +5167,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             if hydrated is not None:
                 item["snippet"] = hydrated["content"][:_LCM_RECALL_SNIPPET_CHARS]
             item["expand_hint"] = _lcm_recall_excerpt_expand_hint(item)
+            if "source_node_id" in hit:
+                item["source_node_id"] = hit["source_node_id"]
             item["citation"] = {
                 "tool": "lcm_expand", "store_id": item["store_id"], "content_offset": span[0],
             }

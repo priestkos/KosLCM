@@ -1986,6 +1986,34 @@ def test_summary_only_session_still_yields_citable_evidence_in_strict_mode(
     assert "kanban dashboard sprint rollup" not in json.dumps(hits)
 
 
+def test_summary_prefers_matching_raw_evidence_over_earlier_sources(recall_engine, monkeypatch):
+    text = "The cobalt orchid launch code is seven."
+    ids = [recall_engine._store.append("gold", {"role": "user", "content": content})
+           for content in ("ordinary weather note", text)]
+    node = _add_summary(recall_engine, "Generated prose about cobalt orchid", session_id="gold",
+                        created_at=10.0, source_ids=ids)
+    _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])
+    payload = _recall(recall_engine, monkeypatch, query="cobalt orchid", include="summaries",
+                      detail="answer_ready", limit=1)
+    hit = payload["hits"][0]
+    assert hit["store_id"] == ids[1]
+    assert hit["source_node_id"] == node
+    assert hit["arms"] == ["summary"]
+    assert hit["snippet"] == hit["content"] == text
+    assert hit["citation"] == {"tool": "lcm_expand", "store_id": ids[1], "content_offset": 0}
+
+
+def test_summary_rejects_corrupt_lineage_and_backfills(recall_engine, monkeypatch):
+    ids = [recall_engine._store.append(session, {"role": "user", "content": "cobalt orchid"})
+           for session in ("foreign", "gold", "gold")]
+    node = _add_summary(recall_engine, "cobalt orchid", session_id="gold", created_at=10.0,
+                        source_ids=[ids[0], f"{ids[1]}junk", ids[2]])
+    _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])
+    payload = _recall(recall_engine, monkeypatch, query="cobalt orchid", include="summaries",
+                      detail="answer_ready", limit=3)
+    assert [hit["store_id"] for hit in payload["hits"]] == [ids[2]]
+
+
 def test_summary_nodes_come_back_as_non_evidence_leads(recall_engine, monkeypatch):
     """FINDING 1: adaptive retrieval's summary-lead path keeps working.
 
