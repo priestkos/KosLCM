@@ -21,6 +21,9 @@ import time
 from pathlib import Path
 from typing import Any, BinaryIO, Dict
 
+if os.name == "nt":
+    from . import windows_payload
+
 DEFAULT_LARGE_OUTPUT_DIRNAME = "lcm-large-outputs"
 _EXTERNALIZED_REF_RE = re.compile(
     r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):.*?;\s*ref=([^;\]\s]+)\]"
@@ -177,7 +180,10 @@ def get_large_output_storage_dir(config, hermes_home: str = "", *, create: bool)
                 raise ValueError(f"Path {path} is not within allowed base {allowed_base}")
     if create:
         missing_dirs = _missing_directory_components(path)
-        path.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            windows_payload.create_directory(path)
+        else:
+            path.mkdir(parents=True, exist_ok=True)
         for created_dir in missing_dirs:
             _fsync_directory(created_dir.parent)
         try:
@@ -203,11 +209,24 @@ def _unlink_partial_payload_at(name: str, *, dir_fd: int) -> None:
         logger.warning("Could not remove partial LCM externalized payload %s: %s", name, exc)
 
 
+def _create_payload_file(path: Path, flags: int) -> int:
+    if os.name == "nt":
+        return windows_payload.create_file(path, flags)
+    return os.open(path, flags, 0o600)
+
+
+def _publish_payload(source: Path, target: Path) -> None:
+    if os.name == "nt":
+        windows_payload.replace(source, target)
+    else:
+        os.replace(source, target)
+
+
 def _write_externalized_payload(path: Path, payload: Dict[str, Any]) -> None:
     data = json.dumps(payload, ensure_ascii=False, indent=2)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
+    fd = _create_payload_file(path, flags)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             fd = -1
@@ -291,7 +310,7 @@ def _replace_externalized_payload(
             tmp_path,
             expected_identity=(tmp_stat.st_dev, tmp_stat.st_ino),
         )
-        os.replace(tmp_path, path)
+        _publish_payload(tmp_path, path)
         _fsync_directory(path.parent)
     except (OSError, TypeError, NotImplementedError):
         _unlink_partial_payload(tmp_path)
@@ -1713,7 +1732,7 @@ def _reassign_oversize_externalized_payload(
             flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
             flags |= getattr(os, "O_CLOEXEC", 0)
             if dir_fd is None:
-                tmp_fd = os.open(tmp_path, flags, 0o600)
+                tmp_fd = _create_payload_file(tmp_path, flags)
             else:
                 tmp_fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
             opened_tmp = os.fstat(tmp_fd)
@@ -1787,7 +1806,7 @@ def _reassign_oversize_externalized_payload(
                 tmp_path,
                 expected_identity=tmp_identity,
             )
-            os.replace(tmp_path, path)
+            _publish_payload(tmp_path, path)
             _fsync_directory(storage_dir)
         else:
             _revalidate_payload_name(

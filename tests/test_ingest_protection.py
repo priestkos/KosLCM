@@ -713,6 +713,16 @@ def test_externalized_payload_reassignment_fsyncs_replacement(tmp_path, monkeypa
 
     fsync_calls = []
     monkeypatch.setattr(externalize_module.os, "fsync", lambda fd: fsync_calls.append(fd))
+    if sys.platform == "win32":
+        import ctypes
+        moves = []
+        move = ctypes.windll.kernel32.MoveFileExW
+
+        def observe_move(src, dest, flags):
+            moves.append((Path(dest), flags, len(fsync_calls)))
+            return move(src, dest, flags)
+
+        monkeypatch.setattr(ctypes.windll.kernel32, "MoveFileExW", observe_move)
 
     moved = reassign_externalized_payloads(
         "old-session",
@@ -722,7 +732,10 @@ def test_externalized_payload_reassignment_fsyncs_replacement(tmp_path, monkeypa
     )
 
     assert moved == 1
-    assert len(fsync_calls) >= 3
+    if sys.platform == "win32":
+        assert fsync_calls and moves == [(result["path"], 0x9, 1)]
+    else:
+        assert len(fsync_calls) >= 3
     payload = json.loads(result["path"].read_text(encoding="utf-8"))
     assert payload["session_id"] == "new-session"
 
@@ -1270,8 +1283,29 @@ def test_externalized_payload_files_are_private(tmp_path):
 
     storage_dir = tmp_path / "externalized"
     payload_file = _externalized_files(tmp_path)[0]
-    assert stat.S_IMODE(storage_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE(payload_file.stat().st_mode) == 0o600
+    if sys.platform == "win32":
+        import os
+        import subprocess
+
+        # Read the actual ACL independently of the writer, not emulated mode bits.
+        for path in (storage_dir, payload_file):
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                 "$ErrorActionPreference='Stop'; $a=Get-Acl -LiteralPath $env:CHECK_PATH; "
+                 "$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; "
+                 "$rules=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])); "
+                 "if (!$a.AreAccessRulesProtected -or $rules.Count -ne 1 -or "
+                 "$rules[0].IdentityReference.Value -ne $sid.Value -or "
+                 "$rules[0].AccessControlType -ne 'Allow' -or "
+                 "$rules[0].FileSystemRights -ne 'FullControl') {throw $a.Sddl}; 'private'"],
+                env={**os.environ, "CHECK_PATH": str(path)}, capture_output=True, text=True,
+                timeout=15,
+            )
+            assert result.returncode == 0, result.stderr
+            assert result.stdout.strip() == "private"
+    else:
+        assert stat.S_IMODE(storage_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(payload_file.stat().st_mode) == 0o600
 
 
 def test_ingest_leaves_normal_media_reference_inline(tmp_path):
