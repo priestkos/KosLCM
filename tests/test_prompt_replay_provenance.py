@@ -175,6 +175,23 @@ def test_replacement_system_after_already_durable_suffix(tmp_path, monkeypatch):
             assert [r["content"] for r in rows] == [m["content"] for m in expected]
 
 
+def test_legacy_retained_suffix_is_not_appended_twice(tmp_path, monkeypatch):
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summary)
+    suffix = {"role": "assistant", "content": "already durable"}
+    with session(tmp_path) as engine:
+        view = engine.compress(anchor() + backlog())
+        engine.ingest([*view, suffix])
+        engine._store._conn.execute("UPDATE messages SET conversation_id = '' WHERE session_id = 'shared'")
+        engine._store._conn.commit()
+        before = engine._store.get_session_messages("shared")
+        assert before[-1]["content"] == suffix["content"]
+    with session(tmp_path) as engine:
+        engine.ingest([*view, suffix, {"role": "user", "content": "continue"}])
+        rows = engine._store.get_session_messages("shared")
+        assert rows[:-1] == before
+        assert rows[-1]["content"] == "continue"
+
+
 @pytest.mark.parametrize("shared", [False, True])
 def test_legacy_rebind_requires_unambiguous_scope(tmp_path, monkeypatch, shared):
     monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summary)

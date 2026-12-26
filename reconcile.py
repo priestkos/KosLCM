@@ -144,7 +144,9 @@ class ReconcileMixin:
             limit=len(messages) - count + int(changed_system),
         )
         for row in rows:
-            if row.get("conversation_id") != self._conversation_id:
+            # replay_rows admits blank legacy IDs only for an unambiguous scoped
+            # session. An unscoped caller must still reject another chat's rows.
+            if not self._conversation_id and row.get("conversation_id") != self._conversation_id:
                 break
             identity = self._message_replay_identity(row, stored_row=True)
             # The replacement can follow a suffix already durable at rebind.
