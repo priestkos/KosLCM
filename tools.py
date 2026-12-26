@@ -3813,7 +3813,10 @@ class _LcmRecallStrictSelector:
         per_session_limit: int,
         expanded_limit: int,
         wave_size: int = _LCM_RECALL_STRICT_READ_WAVE,
+        deadline: float | None = None,
     ) -> None:
+        self._deadline = deadline
+        self.timed_out = False
         self._ordered = ordered
         self._engine = engine
         self._cursor = 0
@@ -3946,7 +3949,7 @@ class _LcmRecallStrictSelector:
         """Prove this candidate can be cited, adopting a representation if needed."""
         hit = entry["hit"]
         row = self._row_for(hit.get("store_id"))
-        if row is None or not str(row.get("content") or ""):
+        if self._expired() or row is None or not str(row.get("content") or ""):
             return False
         # A stale candidate must not attribute a different session's text to this hit.
         if "session_id" in row and row["session_id"] != hit.get("session_id"):
@@ -4033,6 +4036,8 @@ class _LcmRecallStrictSelector:
         entries whose rejection still applies under the current budget.
         """
         while self._cursor < len(self._ordered):
+            if self._expired():
+                break
             entry = self._ordered[self._cursor]
             self._examining = self._cursor
             self._cursor += 1
@@ -4080,6 +4085,11 @@ class _LcmRecallStrictSelector:
             self._admit(entry)
             return entry
         return None
+
+    def _expired(self) -> bool:
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            self.timed_out = True
+        return self.timed_out
 
     def take(self, target: int) -> list[dict[str, Any]]:
         """Top the live set up to ``target`` verified candidates.
@@ -4853,6 +4863,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                     except TimeoutError:
                         timed_out = True
                         coverage["summary"] = "none"
+                        degraded_reasons.append("summary arm timed out")
                     except Exception as exc:  # noqa: BLE001
                         coverage["summary"] = "none"
                         degraded_reasons.append(f"summary arm failed: {exc}")
@@ -4881,6 +4892,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                     except TimeoutError:
                         timed_out = True
                         coverage["chunk"] = "none"
+                        degraded_reasons.append("chunk arm timed out")
                     except Exception as exc:  # noqa: BLE001
                         coverage["chunk"] = "none"
                         degraded_reasons.append(f"chunk arm failed: {exc}")
@@ -5021,6 +5033,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 engine=engine,
                 per_session_limit=_LCM_RECALL_ANSWER_READY_PER_SESSION_LIMIT,
                 expanded_limit=expanded_limit,
+                deadline=deadline,
             )
             selected_entries = strict_selector.take(selection_limit)
             strict_rows = strict_selector.rows
@@ -5086,6 +5099,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 )
                 selected_entries.extend(_novel(more))
             selected_entries = selected_entries[:limit]
+        if reference_strict and strict_selector.timed_out:
+            timed_out = True
+            degraded_reasons.append("citation hydration timed out")
     else:
         selected_entries = ordered
         diversity_dropped = 0

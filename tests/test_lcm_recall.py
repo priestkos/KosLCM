@@ -1198,6 +1198,59 @@ def test_recall_like_fallback_preserves_late_literal_and_reports_bound(recall_en
     assert "LIKE fallback" in payload["degraded_reason"]
 
 
+@pytest.mark.parametrize(
+    ("arm", "include", "scan_name"),
+    [
+        ("summary", "summaries", "run_knn"),
+        ("chunk", "verbatim", "run_chunk_knn"),
+    ],
+)
+def test_full_corpus_scan_timeout_is_degraded(
+    recall_engine, monkeypatch, arm, include, scan_name
+):
+    monkeypatch.setattr(lcm_tools, "_lcm_recall_fts_arm", lambda *_a, **_k: ([], None))
+    calls = []
+
+    def timeout_scan(*_args, **kwargs):
+        calls.append(kwargs)
+        raise TimeoutError(f"simulated {arm} full-corpus scan timeout")
+
+    monkeypatch.setattr(lcm_tools, scan_name, timeout_scan)
+
+    payload = _recall(
+        recall_engine,
+        monkeypatch,
+        include=include,
+        limit=1,
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["full_scan"] is True
+    assert payload["timeout"] is True
+    assert payload["degraded"] is True
+    assert payload["provenance"]["coverage"][arm] == "none"
+    assert f"{arm} arm timed out" in payload["degraded_reason"]
+
+
+def test_strict_hydration_discards_overdue_batch(recall_engine, monkeypatch):
+    recall_engine._config.embeddings_enabled = False
+    recall_engine._store.append("session", {"role": "user", "content": "cobalt orchid"})
+    get_batch = recall_engine._store.get_batch
+    clock = time.monotonic()
+    monkeypatch.setattr(lcm_tools, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock))
+
+    def overdue(ids):
+        nonlocal clock
+        clock += 1000
+        return get_batch(ids)
+
+    monkeypatch.setattr(recall_engine._store, "get_batch", overdue)
+    payload = _recall(recall_engine, monkeypatch, query="cobalt orchid", detail="answer_ready")
+    assert payload["hits"] == []
+    assert payload["timeout"] and payload["degraded"]
+    assert "citation hydration timed out" in payload["degraded_reason"]
+
+
 def test_recall_store_failure_is_not_an_empty_success(recall_engine, monkeypatch):
     recall_engine._config.embeddings_enabled = False
 
