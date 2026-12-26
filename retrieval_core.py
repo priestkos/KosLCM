@@ -119,6 +119,15 @@ def _run_pooled_knn(
                 if time.monotonic() >= deadline:
                     raise TimeoutError("semantic vector search deadline exhausted")
                 return query(store)
+            except sqlite3.OperationalError as exc:
+                # A deadline can interrupt profile lookup before the scan starts.
+                # Keep unrelated SQLite failures visible, even on slow queries.
+                if (
+                    getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
+                    or str(exc).lower() == "interrupted"
+                ):
+                    raise TimeoutError("semantic vector search deadline exhausted") from exc
+                raise
             finally:
                 if vector_conn is not None:
                     vector_conn.set_progress_handler(None, 1000)

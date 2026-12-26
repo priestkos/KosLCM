@@ -659,6 +659,43 @@ def test_full_scan_uses_one_snapshot_across_batches(tmp_path, monkeypatch):
         dag.close()
 
 
+def test_pooled_vector_interrupt_becomes_timeout_and_store_recovers(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from hermes_lcm import retrieval_core
+
+    engine = SimpleNamespace(_store=SimpleNamespace(db_path=tmp_path / "pool.db"), _config=LCMConfig())
+    now = [0.0]
+    monkeypatch.setattr(retrieval_core, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    seen = []
+
+    def query(store):
+        seen.append(store)
+        if len(seen) == 1:
+            now[0] = 2.0
+        return store.connection.execute(
+            "WITH RECURSIVE t(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM t WHERE i<1000) "
+            "SELECT max(i) FROM t"
+        ).fetchone()[0]
+
+    def run(callback):
+        return retrieval_core._run_pooled_knn(
+            engine, vector_store_cls=VectorStore, scan_rows=1, deadline=1.0, query=callback
+        )
+
+    try:
+        with pytest.raises(TimeoutError, match="deadline exhausted") as error:
+            run(query)
+        assert error.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+        assert query(seen[0]) == 1000  # stale progress handler would interrupt this
+        now[0] = 0.0
+        assert run(query) == 1000
+        assert seen[0] is seen[-1]
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            run(lambda store: store.connection.execute("SELECT * FROM nonexistent"))
+    finally:
+        retrieval_core._reset_vector_store_pool()
+
+
 def test_full_scan_batches_the_whole_corpus_and_reaches_the_oldest(tmp_path):
     """F31 §2: with full_scan the bound is a BATCH SIZE, not a recency window.
 
