@@ -26288,6 +26288,20 @@ class TestHandleGrepCrossSession:
         assert sessions_seen == {"test-session"}
 
 
+def _payload_link(link, target, request):
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        import _winapi
+        directory = link.parent.parent / "outside-payloads"
+        directory.mkdir()
+        _winapi.CreateJunction(str(directory), str(link))
+        request.addfinalizer(link.rmdir)
+        assert link.resolve() == directory.resolve()
+
+
 class TestHandleGrepExternalizedPayloads:
     def _externalize(self, engine, content, tool_call_id="call-search"):
         before = set(Path(engine._hermes_home, "lcm-large-outputs").glob("*.json"))
@@ -26613,7 +26627,16 @@ class TestHandleGrepExternalizedPayloads:
             refs_probed.append(ref)
             return {"readable": False, "error": "missing"}
 
+        real_lstat = Path.lstat
+        regular = Path(__file__).lstat()
+
+        def payload_stat(path):
+            if path.parent == storage and path.name.startswith("payload-"):
+                return regular
+            return real_lstat(path)
+
         monkeypatch.setattr(Path, "iterdir", many_payloads)
+        monkeypatch.setattr(Path, "lstat", payload_stat)
         monkeypatch.setattr(lcm_tools, "_inspect_externalized_payload_metadata", reject_probe)
 
         result = json.loads(
@@ -26702,6 +26725,7 @@ class TestHandleGrepExternalizedPayloads:
 
     def test_auto_discovery_keeps_malformed_symlink_and_foreign_payloads_fail_closed(
         self,
+        request,
         externalized_search_engine,
     ):
         valid_ref = self._externalize(externalized_search_engine, "valid needle " * 20)
@@ -26714,7 +26738,7 @@ class TestHandleGrepExternalizedPayloads:
             json.dumps({"session_id": "foreign-session", "content": "needle"}),
             encoding="utf-8",
         )
-        (storage / "linked.json").symlink_to(storage / valid_ref)
+        _payload_link(storage / "linked.json", storage / valid_ref, request)
 
         result = json.loads(
             externalized_search_engine.handle_tool_call(
@@ -26757,7 +26781,7 @@ class TestHandleGrepExternalizedPayloads:
         assert [item["ref"] for item in filtered["results"]] == [current_ref]
         assert "not owned by the active session" in rejected["error"]
 
-    def test_explicit_refs_reject_invalid_and_symlink_refs(self, externalized_search_engine):
+    def test_explicit_refs_reject_invalid_and_symlink_refs(self, externalized_search_engine, request):
         invalid = json.loads(
             externalized_search_engine.handle_tool_call(
                 "lcm_grep",
@@ -26771,7 +26795,13 @@ class TestHandleGrepExternalizedPayloads:
         ref = self._externalize(externalized_search_engine, "needle target " * 20)
         storage = Path(externalized_search_engine._hermes_home, "lcm-large-outputs")
         link = storage / "linked.json"
-        link.symlink_to(storage / ref)
+        _payload_link(link, storage / ref, request)
+        from hermes_lcm.externalize import read_externalized_payload_search_prefix
+        prefix = read_externalized_payload_search_prefix(
+            link.name, config=externalized_search_engine._config,
+            hermes_home=externalized_search_engine._hermes_home,
+        )
+        assert prefix["status"] == "symlink"
         symlink = json.loads(
             externalized_search_engine.handle_tool_call(
                 "lcm_grep",

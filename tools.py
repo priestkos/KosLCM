@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, TYPE_CHECKING
 
 from .externalize import (
+    _is_symlink_or_reparse_point,
     _inspect_top_level_json_string_fields_before_content as _externalized_top_level_fields_before_content,
     extract_externalized_ref,
     extract_externalized_refs,
@@ -2600,7 +2601,12 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             for ref in discovered_refs:
                 scan_counts["discovery_files"] += 1
                 path = storage_dir / ref
-                if path.is_symlink():
+                try:
+                    entry = path.lstat()
+                except OSError:
+                    scan_counts["rejected_invalid_or_unreadable"] += 1
+                    continue
+                if _is_symlink_or_reparse_point(entry):
                     scan_counts["rejected_symlink"] += 1
                     continue
                 metadata = _inspect_externalized_payload_metadata(
@@ -2646,7 +2652,11 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         for ref in candidate_refs:
             if externalized_refs is not None:
                 path = storage_dir / ref
-                if path.is_symlink():
+                try:
+                    entry = path.lstat()
+                except OSError:
+                    return json.dumps({"error": f"Externalized ref is not readable: {ref}"})
+                if _is_symlink_or_reparse_point(entry):
                     scan_counts["rejected_symlink"] += 1
                     return json.dumps({"error": f"Externalized ref is a symlink: {ref}"})
                 metadata = _inspect_externalized_payload_metadata(

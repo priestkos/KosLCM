@@ -1195,7 +1195,7 @@ def read_externalized_payload_search_prefix(
         return {"status": "missing", "ref": ref}
     except OSError:
         return {"status": "unreadable", "ref": ref}
-    if stat.S_ISLNK(expected_stat.st_mode):
+    if _is_symlink_or_reparse_point(expected_stat):
         return {"status": "symlink", "ref": ref}
     if not stat.S_ISREG(expected_stat.st_mode):
         return {"status": "missing", "ref": ref}
