@@ -1585,7 +1585,16 @@ class VectorStore:
                 stopped_early = True
                 break
             batch = candidate_ids[start:start + batch_rows]
-            rowids, embedded_ids, kinds, scores = score_batch(batch, cache_batches)
+            try:
+                rowids, embedded_ids, kinds, scores = score_batch(batch, cache_batches)
+            except sqlite3.OperationalError as exc:
+                # A deadline inside a read must preserve the same completed top-k
+                # as expiry between batches. Leave first-batch errors to the caller.
+                if (not scanned or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT
+                        or deadline is None or _monotonic() < deadline):
+                    raise
+                stopped_early = True
+                break
             scanned += len(scores)
             best.extend(
                 (int(rowid), str(embedded_id), float(score), str(kind))

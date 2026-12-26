@@ -625,6 +625,39 @@ def test_full_scan_releases_preexisting_stale_read_transaction(tmp_path):
         dag.close()
 
 
+def test_later_sqlite_interrupt_preserves_completed_batch(tmp_path, monkeypatch):
+    path = tmp_path / "interrupt.db"
+    dag = SummaryDAG(path)
+    store = VectorStore(path, bounded_scan_rows=1)
+    try:
+        _seed_scan_corpus(dag, store, 3, gold_vector=[1.0, 0.0, 0.0], filler_vector=[0.0, 1.0, 0.0])
+        original = store._load_vectors_for_ids
+        completed = []
+        now = [0.0]
+
+        def load(*args, **kwargs):
+            if completed:
+                now[0] = 2.0
+                # Run enough VM steps for the real SQLite deadline handler to interrupt.
+                store.connection.execute("WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL "
+                                         "SELECT n+1 FROM seq WHERE n<5000) SELECT sum(n) FROM seq").fetchone()
+                pytest.fail("SQLite did not interrupt the second read")
+            rows = original(*args, **kwargs)
+            completed.extend(rows[1])
+            return rows
+
+        monkeypatch.setattr(store, "_load_vectors_for_ids", load)
+        monkeypatch.setattr(vector_store_module, "_monotonic", lambda: now[0])
+        result = store.knn([0.0, 1.0, 0.0], model="scan", full_scan=True, deadline=1.0)
+        assert now[0] == 2.0 and result.coverage == "bounded"
+        assert result.scanned == 1 and result.total is None
+        assert [row[0] for row in result] == [str(completed[0])]
+        assert not store.connection.in_transaction
+    finally:
+        store.close()
+        dag.close()
+
+
 def test_full_scan_uses_one_snapshot_across_batches(tmp_path, monkeypatch):
     path = tmp_path / "snapshot.db"
     dag = SummaryDAG(path)
