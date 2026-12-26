@@ -7,6 +7,7 @@ data and is safe only on a local filesystem owned by the current user.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -528,6 +529,9 @@ def _pin_root(candidate: BackupCandidate, pin: ExitStack) -> None:
             pin.callback(os.close, fd)
             current = os.fstat(fd)
     except OSError as exc:
+        # Resource pressure denies this lease, not the existing owner's root identity.
+        if exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EAGAIN, errno.EINTR):
+            raise BackupConfigurationError("root_pin_unavailable") from exc
         raise BackupConfigurationError("unsafe_root", source_key=candidate.source_key) from exc
     if (_redirect(current) or not stat.S_ISDIR(current.st_mode)
             or (current.st_dev, current.st_ino) != candidate.root_observation):

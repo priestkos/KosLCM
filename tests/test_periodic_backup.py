@@ -7,6 +7,7 @@ sleep.  Every test has bounded waits and the autouse fixture proves teardown.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -259,6 +260,43 @@ def test_root_pin_survives_shared_leases_and_draining_worker(tmp_path, monkeypat
         engine.shutdown()
     pb._reset_registry_for_tests()
     assert len(released) == 2 and released[1] is first
+
+
+def test_descriptor_exhaustion_rejects_only_new_lease(tmp_path, monkeypatch):
+    entered, exit_worker, _ = _blocking_worker(monkeypatch)
+    config, home, _ = _config(tmp_path)
+    engine = LCMEngine(config=config, hermes_home=str(home))
+    pin_root = pb._pin_root
+    attempts = []
+
+    def fail_pin(candidate, pin):
+        def exhausted(path, *args):
+            attempts.append(path)
+            raise OSError(errno.EMFILE, "descriptor limit")
+
+        with monkeypatch.context() as fault:
+            if os.name == "nt":
+                fault.setattr(Path, "lstat", exhausted)
+            else:
+                fault.setattr(os, "open", exhausted)
+            pin_root(candidate, pin)
+
+    try:
+        assert entered.wait(2)
+        snapshot = _snapshot(engine)
+        owner = pb._SOURCES[snapshot.source_key]
+        with monkeypatch.context() as fault:
+            fault.setattr(pb, "_pin_root", fail_pin)
+            registration, handle = pb.acquire_backup_lease(engine)
+        assert attempts == [snapshot.root_path]
+        assert handle is None and registration.status == "error"
+        assert not owner.cancel.is_set()
+        retry, extra = pb.acquire_backup_lease(engine)
+        assert retry.status == "active" and extra is not None
+        pb.release_backup_lease(extra)
+    finally:
+        exit_worker.set()
+        engine.shutdown()
 
 
 def test_replaced_root_after_candidate_validation_suspends_owner(tmp_path, monkeypatch):
