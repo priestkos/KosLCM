@@ -163,6 +163,35 @@ class TestChunkWriteAndKnn:
         finally:
             vs.close()
 
+    def test_full_scan_preserves_enclosing_write(self, store):
+        store.ensure_chunk_schema()
+        with store._write_transaction():
+            _write(store, "10:0", 10, 0, [1.0, 0.0, 0.0, 0.0])
+            result = store.knn_chunks([1.0, 0.0, 0.0, 0.0], model=MODEL, full_scan=True)
+            assert result[0][0] == "10:0"
+            assert store.connection.in_transaction
+        assert store.connection.execute("SELECT COUNT(*) FROM lcm_chunk_vectors").fetchone()[0] == 1
+
+    def test_full_scan_deadline_in_last_chunk_batch(self, store, monkeypatch):
+        _write(store, "10:0", 10, 0, [1.0, 0.0, 0.0, 0.0])
+        now = [0.0]
+        decode = store._decode_stored_vec
+
+        def expire(*args):
+            assert store.connection.in_transaction
+            now[0] = 2.0
+            return decode(*args)
+
+        monkeypatch.setattr(vector_store_module, "_monotonic", lambda: now[0])
+        monkeypatch.setattr(store, "_decode_stored_vec", expire)
+        result = store.knn_chunks(
+            [1.0, 0.0, 0.0, 0.0], model=MODEL, full_scan=True, deadline=1.0
+        )
+        assert result.coverage == "bounded"
+        assert result.scanned == 1
+        assert result.total is None
+        assert not store.connection.in_transaction
+
     def test_full_scan_no_decodable_chunks(self, store):
         _write(store, "10:0", 10, 0, [1.0, 0.0, 0.0, 0.0])
         store.connection.execute("UPDATE lcm_chunk_vectors SET vec = X'00'")

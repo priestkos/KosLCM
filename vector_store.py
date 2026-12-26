@@ -39,7 +39,9 @@ from .sqlite_util import _is_sqlite_locked_error
 
 logger = logging.getLogger(__name__)
 
-_monotonic = time.monotonic
+
+def _monotonic() -> float:
+    return time.monotonic()
 
 
 def _prescreen_deadline_expired(deadline: float | None, scanned_rows: int) -> bool:
@@ -2201,6 +2203,50 @@ class VectorStore:
             # approximate (recall@M) result, not exact like the exact-scan 'full'.
             return KNNResult(candidates, coverage="full_approx")
 
+        return self._exact_knn(
+            identity, query, dim, dtype, k, numpy, chunk=False,
+            since=since, until=until, conversation_ids=conversation_ids, source=source,
+            full_scan=full_scan, scan_max_rows=scan_max_rows, scan_budget_s=scan_budget_s,
+            operation_started=operation_started, deadline=deadline,
+        )
+
+    @contextmanager
+    def _scan_snapshot(self, full_scan: bool, deadline: float | None) -> Iterator[None]:
+        """Keep candidate selection and scoring on one snapshot across batches."""
+        if not full_scan:
+            yield
+            return
+        with self._write_lock:
+            if self._txn_depth:
+                # A reentrant scan borrows the publisher's transaction.
+                yield
+                return
+            conn = self._conn
+            # This store owns its connection (diagnostics are read-only). Outside
+            # _write_transaction a leftover BEGIN pins a stale read snapshot.
+            if conn.in_transaction:
+                conn.set_progress_handler(None, 0)
+                conn.rollback()
+            try:
+                conn.execute("BEGIN")
+                if deadline is not None:
+                    conn.set_progress_handler(lambda: int(_monotonic() >= deadline), 1000)
+                    if _monotonic() >= deadline:
+                        raise _PrescreenDeadlineExpired()
+                yield
+            finally:
+                # An expired SQLite handler must not interrupt the rollback.
+                conn.set_progress_handler(None, 0)
+                if conn.in_transaction:
+                    conn.rollback()
+
+    def _exact_knn(
+        self, identity: str, query: Sequence[float], dim: int, dtype: str,
+        k: int, numpy: Any, *, chunk: bool, since: float | None, until: float | None,
+        conversation_ids: Sequence[str] | None, source: str | None,
+        full_scan: bool, scan_max_rows: int, scan_budget_s: float,
+        operation_started: float, deadline: float | None,
+    ) -> KNNResult:
         probe_limit, scan_limit = self._scan_limits(
             full_scan=full_scan, scan_max_rows=scan_max_rows
         )
@@ -2212,85 +2258,68 @@ class VectorStore:
                 if scan_deadline is None
                 else min(scan_deadline, budget_deadline)
             )
-        # Probe one past the scan limit through the indexed candidate query.
-        # This determines full-vs-bounded coverage without COUNT(*) scanning the
-        # entire identity on every request.
-        try:
-            probed_ids = self._read_with_deadline(
-                lambda reader: reader._bounded_candidate_ids(
-                    identity,
-                    since=since,
-                    until=until,
-                    conversation_ids=conversation_ids,
-                    source=source,
-                    limit=probe_limit,
-                ),
-                scan_deadline,
+
+        def probe(reader: VectorStore) -> list[str]:
+            load = reader._bounded_chunk_candidate_ids if chunk else reader._bounded_candidate_ids
+            return load(
+                identity, since=since, until=until, conversation_ids=conversation_ids,
+                source=source, limit=probe_limit,
             )
-        except _UnverifiableProvenance:
-            return KNNResult(coverage="none", reason="unverifiable_provenance")
-        except _PrescreenDeadlineExpired as exc:
-            return KNNResult(
-                coverage="bounded",
-                scanned=exc.scanned,
-            )
-        if not probed_ids:
-            return KNNResult(coverage="none")
-        scan_ids = probed_ids if scan_limit is None else probed_ids[:scan_limit]
-        candidate_coverage = (
-            "bounded"
-            if source is not None
-            or (scan_limit is not None and len(probed_ids) > scan_limit)
-            else "full"
-        )
 
         if numpy is not None:
             query_array = numpy.asarray(query, dtype=numpy.float32)
+            load_matrix = self._numpy_chunk_rows if chunk else self._numpy_rows
 
-            def score_batch(
-                batch_ids: Sequence[str], cache: bool
-            ) -> tuple[Any, Any, Any, Any]:
-                rowids, embedded_ids, kinds, matrix = self._numpy_rows(
-                    numpy,
-                    identity,
-                    dim,
-                    batch_ids,
-                    dtype,
-                    cache=cache,
+            def score_batch(batch_ids: Sequence[str], cache: bool):
+                rowids, ids, kinds, matrix = load_matrix(
+                    numpy, identity, dim, batch_ids, dtype, cache=cache
                 )
-                return rowids, embedded_ids, kinds, matrix @ query_array
+                return rowids, ids, kinds, matrix @ query_array
         else:
-            # The candidate enumeration itself runs at the SQL layer: the column
-            # filters + ORDER BY source latest_at DESC run inside SQLite, and
-            # only ONE batch of vectors is decoded into host memory at a time.
-            # Filters live in the WHERE clause, so a filtered match is never
-            # lost; only the source-lineage walk runs on the enumerated set.
-            def score_batch(
-                batch_ids: Sequence[str], _cache: bool
-            ) -> tuple[Any, Any, Any, Any]:
-                rowids, embedded_ids, kinds, vectors = self._load_vectors_for_ids(
-                    identity,
-                    dim,
-                    batch_ids,
-                    dtype,
-                )
-                return rowids, embedded_ids, kinds, [
+            load_vectors = self._load_chunk_vectors_for_ids if chunk else self._load_vectors_for_ids
+
+            def score_batch(batch_ids: Sequence[str], _cache: bool):
+                rowids, ids, kinds, vectors = load_vectors(identity, dim, batch_ids, dtype)
+                return rowids, ids, kinds, [
                     sum(value * query_value for value, query_value in zip(vector, query))
                     for vector in vectors
                 ]
 
-        candidates, scanned_rows, stopped_early = self._scan_ranked(
-            candidate_ids=scan_ids,
-            batch_rows=max(1, self.bounded_scan_rows),
-            budget_s=scan_budget_s,
-            deadline=scan_deadline,
-            limit=k,
-            score_batch=score_batch,
-        )
-        return self._exact_scan_result(
-            candidates, scanned_rows, stopped_early, candidate_coverage,
-            len(scan_ids), identity, chunk=False,
-        )
+        try:
+            with self._scan_snapshot(full_scan, scan_deadline):
+                # A separate deadline reader would lose the full scan's snapshot.
+                probed_ids = probe(self) if full_scan else self._read_with_deadline(probe, scan_deadline)
+                if not probed_ids:
+                    return KNNResult(coverage="none")
+                scan_ids = probed_ids if scan_limit is None else probed_ids[:scan_limit]
+                bounded = (not chunk and source is not None) or len(scan_ids) < len(probed_ids)
+                candidates, scanned, stopped = self._scan_ranked(
+                    candidate_ids=scan_ids,
+                    batch_rows=max(1, self.bounded_scan_rows),
+                    budget_s=scan_budget_s,
+                    deadline=scan_deadline,
+                    limit=k,
+                    score_batch=score_batch,
+                )
+                if scan_deadline is not None and _monotonic() >= scan_deadline:
+                    if not scanned:
+                        raise _PrescreenDeadlineExpired()
+                    stopped = True
+                return self._exact_scan_result(
+                    candidates, scanned, stopped, "bounded" if bounded else "full",
+                    len(scan_ids), identity, chunk=chunk,
+                )
+        except _UnverifiableProvenance:
+            return KNNResult(coverage="none", reason="unverifiable_provenance")
+        except (_PrescreenDeadlineExpired, sqlite3.OperationalError) as exc:
+            if isinstance(exc, sqlite3.OperationalError) and (
+                getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT
+                or scan_deadline is None or _monotonic() < scan_deadline
+            ):
+                raise
+            if full_scan and deadline is not None and _monotonic() >= deadline:
+                raise TimeoutError("full-corpus vector scan deadline exhausted") from exc
+            return KNNResult(coverage="bounded", scanned=0)
 
     def _exact_scan_result(
         self,
@@ -2874,76 +2903,11 @@ class VectorStore:
             # keeps only M=mult*k survivors -> approximate top-k, not exact.
             return KNNResult(candidates, coverage="full_approx")
 
-        probe_limit, scan_limit = self._scan_limits(
-            full_scan=full_scan, scan_max_rows=scan_max_rows
-        )
-        scan_deadline = deadline
-        if scan_budget_s > 0:
-            budget_deadline = operation_started + scan_budget_s
-            scan_deadline = (
-                budget_deadline
-                if scan_deadline is None
-                else min(scan_deadline, budget_deadline)
-            )
-        try:
-            probed_ids = self._read_with_deadline(
-                lambda reader: reader._bounded_chunk_candidate_ids(
-                    identity,
-                    since=since,
-                    until=until,
-                    conversation_ids=conversation_ids,
-                    source=source,
-                    limit=probe_limit,
-                ),
-                scan_deadline,
-            )
-        except _PrescreenDeadlineExpired as exc:
-            return KNNResult(
-                coverage="bounded",
-                scanned=exc.scanned,
-            )
-        if not probed_ids:
-            return KNNResult(coverage="none")
-        scan_ids = probed_ids if scan_limit is None else probed_ids[:scan_limit]
-        candidate_coverage = (
-            "bounded"
-            if scan_limit is not None and len(probed_ids) > scan_limit
-            else "full"
-        )
-
-        if numpy is not None:
-            query_array = numpy.asarray(query, dtype=numpy.float32)
-
-            def score_batch(
-                batch_ids: Sequence[str], cache: bool
-            ) -> tuple[Any, Any, Any, Any]:
-                rowids, chunk_ids, kinds, matrix = self._numpy_chunk_rows(
-                    numpy, identity, dim, batch_ids, dtype, cache=cache
-                )
-                return rowids, chunk_ids, kinds, matrix @ query_array
-        else:
-            def score_batch(
-                batch_ids: Sequence[str], _cache: bool
-            ) -> tuple[Any, Any, Any, Any]:
-                rowids, chunk_ids, kinds, vectors = self._load_chunk_vectors_for_ids(
-                    identity, dim, batch_ids, dtype
-                )
-                return rowids, chunk_ids, kinds, [
-                    sum(value * query_value for value, query_value in zip(vector, query))
-                    for vector in vectors
-                ]
-
-        candidates, scanned_rows, stopped_early = self._scan_ranked(
-            candidate_ids=scan_ids,
-            batch_rows=max(1, self.bounded_scan_rows),
-            budget_s=scan_budget_s,
-            deadline=scan_deadline,
-            limit=k,
-            score_batch=score_batch,
-        )
-        return self._exact_scan_result(
-            candidates, scanned_rows, stopped_early, candidate_coverage,
-            len(scan_ids), identity, chunk=True,
+        return self._exact_knn(
+            identity, query, dim, dtype, k, numpy, chunk=True,
+            since=since, until=until, conversation_ids=conversation_ids, source=source,
+            full_scan=full_scan, scan_max_rows=scan_max_rows, scan_budget_s=scan_budget_s,
+            operation_started=operation_started, deadline=deadline,
         )
 
     def _current_chunk_profile(self) -> sqlite3.Row | None:
