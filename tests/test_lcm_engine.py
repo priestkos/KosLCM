@@ -12514,7 +12514,11 @@ class TestSessionRollover:
 
         assert "LCM session-end lifecycle finalization interrupted" in caplog.text
 
-    def test_on_session_end_returns_quickly_under_real_sqlite_writer_lock(self, engine, caplog):
+    @pytest.mark.parametrize("budget_ms", [50, 500])
+    def test_on_session_end_returns_quickly_under_real_sqlite_writer_lock(
+        self, engine, caplog, monkeypatch, budget_ms,
+    ):
+        monkeypatch.setattr(lcm_engine, "_SESSION_END_BUSY_TIMEOUT_MS", budget_ms)
         engine.on_session_start("test-session", platform="discord")
         engine._store._conn.execute("PRAGMA busy_timeout=750")
         engine._lifecycle._conn.execute("PRAGMA busy_timeout=750")
@@ -12525,13 +12529,14 @@ class TestSessionRollover:
         try:
             started = time.monotonic()
             with caplog.at_level(logging.WARNING):
-                engine.on_session_end("test-session", [{"role": "user", "content": "hello"}])
+                result = engine.on_session_end("test-session", [{"role": "user", "content": "hello"}])
             elapsed = time.monotonic() - started
         finally:
             locker.execute("ROLLBACK")
             locker.close()
 
-        assert elapsed < 0.3
+        assert result == lcm_engine.SessionEndResult(False, "raw", "sqlite_locked")
+        assert budget_ms / 1000 <= elapsed < budget_ms / 1000 + 0.25
         assert engine._store._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 750
         assert engine._lifecycle._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 750
         assert "LCM session-end raw-message ingest skipped due to SQLite lock" in caplog.text
@@ -15667,8 +15672,8 @@ class TestSessionRollover:
             bypass_state = engine._lifecycle.get_by_conversation("later-bypass-conversation")
             assert normal_state is not None
             assert normal_state.last_finalized_session_id == "shared-session"
-            assert bypass_state is not None
-            assert bypass_state.last_finalized_session_id != "shared-session"
+            # A stateless bind must not even create an empty lifecycle row (#672).
+            assert bypass_state is None
         finally:
             engine.shutdown()
 
