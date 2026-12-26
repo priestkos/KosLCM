@@ -917,6 +917,12 @@ class ReconcileMixin:
             return None
         value = message.get("content")
         note = self._append_lcm_note_to_content("")
+        if isinstance(value, str) and value.startswith("[") and note.lstrip() in value:
+            # Some hosts return canonical JSON parts. Ingest still checks the scoped head.
+            try:
+                value = self._identity_content_for_active_cleanup(value)
+            except RecursionError:
+                return None
         if isinstance(value, list) and value[-1:] == self._append_lcm_note_to_content([]):
             return {**message, "content": value[:-1]}
         if isinstance(value, str) and value.endswith(note):

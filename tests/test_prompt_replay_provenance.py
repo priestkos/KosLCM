@@ -95,6 +95,26 @@ def test_local_rendering_quoted_as_prompt_only_appears_once(tmp_path, monkeypatc
         assert sum(m["content"].count(quoted) for m in view) == 1
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_serialized_system_annotation_requires_original_row(tmp_path, changed):
+    import json
+
+    parts = [{"type": "text", "text": "original"},
+             {"type": "image_url", "image_url": {"url": "https://example.test/system.png"}}]
+    with session(tmp_path) as engine:
+        engine.ingest([{"role": "system", "content": parts}, anchor()[1]])
+        emitted = engine._append_lcm_note_to_content(parts)
+    if changed:
+        emitted[0] = {"type": "text", "text": "new policy"}
+    replay = json.dumps(emitted, ensure_ascii=False, sort_keys=True)
+    with session(tmp_path) as engine:
+        engine.ingest([{"role": "system", "content": replay}])
+        systems = [r for r in engine._store.get_session_messages("shared") if r["role"] == "system"]
+        assert len(systems) == (2 if changed else 1)
+        if changed:
+            assert systems[-1]["content"] == replay
+
+
 @pytest.mark.parametrize("structured", [False, True])
 @pytest.mark.parametrize("changed", [False, True])
 def test_annotated_system_requires_matching_scoped_source(tmp_path, structured, changed):
