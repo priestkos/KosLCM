@@ -774,6 +774,44 @@ def test_n3_verified_pointer_rejects_altered_published_generation(
     engine.shutdown()
 
 
+@pytest.mark.parametrize("failure", ["crash", "lcm.db", "manifest.json", "rmdir"])
+def test_retention_retries_interrupted_delete(tmp_path, monkeypatch, failure):
+    publish = pb.run_periodic_backup
+    entered, _, _ = _blocking_worker(monkeypatch)
+    config, home, _ = _config(tmp_path, periodic_backup_keep_last=1)
+    engine = LCMEngine(config=config, hermes_home=str(home))
+    try:
+        assert entered.wait(2)
+        first = _snapshot(engine)
+        old = _publish(publish, first)["generation"]
+        namespace = _namespace(first)
+        second = _snapshot(engine)
+        unlink, rmdir = Path.unlink, Path.rmdir
+
+        def interrupt(point, snapshot):
+            if failure == "crash" and point == "after_pointer_durable_before_retention":
+                raise PermissionError("interrupted")
+
+        def locked(path, *args, **kwargs):
+            if old in str(path) and (failure == "rmdir" or path.name == failure):
+                raise PermissionError("interrupted")
+            return (rmdir if failure == "rmdir" else unlink)(path, *args, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(Path, "rmdir" if failure == "rmdir" else "unlink", locked)
+            with pytest.raises(PermissionError, match="interrupted"):
+                _publish(publish, second, hook=interrupt)
+        current = pb.read_verified_pointer(second)
+        assert current["generation"] != old
+        assert any(old in path.name for path in namespace.iterdir())
+        latest = _publish(publish, _snapshot(engine))
+        assert latest == pb.read_verified_pointer(first)
+        assert not any(old in path.name for path in namespace.iterdir())
+        assert _generation_names(first) == [latest["generation"]]
+    finally:
+        engine.shutdown()
+
+
 def test_retention_preserves_unrecognized_generation_directory(tmp_path, monkeypatch):
     original_run = pb.run_periodic_backup
     entered, _exit, _calls = _blocking_worker(monkeypatch)

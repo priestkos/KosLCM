@@ -832,7 +832,7 @@ def read_verified_pointer(snapshot: BackupSnapshot) -> dict[str, Any] | None:
         if state == "ABSENT":
             return None
         pointer = _strict_json_bytes(raw or b"")
-        if not isinstance(pointer, dict) or set(pointer) != {
+        if not isinstance(pointer, dict) or set(pointer) - {"pending"} != {
             "schema", "source_key", "generation", "manifest_sha256", "history"
         }:
             raise BackupError("invalid_pointer_shape")
@@ -848,9 +848,10 @@ def read_verified_pointer(snapshot: BackupSnapshot) -> dict[str, Any] | None:
         ):
             raise BackupError("foreign_pointer")
         seen = {generation}
-        if not isinstance(pointer["history"], list):
+        pending = pointer.get("pending", [])
+        if not isinstance(pointer["history"], list) or not isinstance(pending, list):
             raise BackupError("invalid_pointer_history")
-        for item in pointer["history"]:
+        for item in [*pointer["history"], *pending]:
             if (not isinstance(item, list) or len(item) != 2
                     or not all(isinstance(value, str) for value in item)
                     or not re.fullmatch(r"generation-[0-9a-f]{32}", item[0])
@@ -962,35 +963,83 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def _retention(snapshot: BackupSnapshot, namespace: Path, pointer: dict[str, Any],
-               expired: list[list[str]]) -> None:
-    # Only prior publications can expire. Never adopt directories from a scan:
-    # a failed pointer replace can leave a perfectly valid, unpublished copy.
+def _pending_retention(namespace: Path, prior: dict[str, Any] | None) -> list[list[str]]:
+    # Acknowledge completed deletes at the next atomic publication. Only a
+    # confirmed absence of both names clears a previously published intent.
+    pending = []
+    for item in (prior or {}).get("pending", []):
+        for path in (namespace / item[0], namespace / (".deleting-" + item[0])):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass  # Inaccessible is not absent.
+            pending.append(item)
+            break
+    return pending
+
+
+def _retention(snapshot: BackupSnapshot, namespace: Path, pointer: dict[str, Any]) -> None:
+    # Only prior publications can expire. Never adopt directories from a scan.
     if read_verified_pointer(snapshot) != pointer:
         raise BackupError("pointer_not_verified_for_retention")
-    for name, expected_digest in expired:
-        generation = namespace / name
+    for name, expected_digest in pointer.get("pending", []):
+        original = namespace / name
+        retiring = namespace / (".deleting-" + name)
         try:
+            try:
+                original.lstat()
+            except FileNotFoundError:
+                generation = retiring
+            else:
+                generation = original
+                if os.path.lexists(retiring):
+                    continue
             observed = _assert_private_directory(generation, reason="unsafe_generation_directory")
-            data, digest, _ = _read_entry(generation / "manifest.json", _MAX_METADATA_BYTES)
-            if digest != expected_digest:
-                continue
-            manifest = _strict_json_bytes(data)
-            if (not isinstance(manifest, dict) or manifest.get("source_key") != snapshot.source_id
-                    or manifest.get("generation") != name):
-                continue
-            _verify_generation(generation, manifest)
+            remaining = {entry.name for entry in generation.iterdir()}
+            if remaining or generation == original:
+                data, digest, _ = _read_entry(generation / "manifest.json", _MAX_METADATA_BYTES)
+                if digest != expected_digest:
+                    continue
+                manifest = _strict_json_bytes(data)
+                if (not isinstance(manifest, dict) or manifest.get("source_key") != snapshot.source_id
+                        or manifest.get("generation") != name):
+                    continue
+                if generation == original:
+                    _verify_generation(generation, manifest)
+                    remaining = {"manifest.json", *manifest["files"]}
+                else:
+                    # A crash may have removed some files, including the DB.
+                    # Never use untrusted manifest keys to construct paths.
+                    files = manifest.get("files")
+                    if not isinstance(files, dict) or not remaining <= {"manifest.json", *files}:
+                        continue
+                    for child in remaining - {"manifest.json"}:
+                        _, digest, size = _read_entry(generation / child, None)
+                        if files[child] != {"sha256": digest, "size": size}:
+                            raise BackupError("generation_byte_mismatch")
         except (BackupError, OSError, sqlite3.Error):
             continue  # Preserve foreign or damaged generations for inspection.
         if name == pointer["generation"] or read_verified_pointer(snapshot) != pointer:
             raise BackupError("pointer_changed")
-        for child in (*manifest["files"], "manifest.json"):
-            current = _assert_private_directory(generation, reason="unsafe_generation_directory")
+        if generation == original:
+            # The rename marks a fully verified generation before any unlink.
+            current = _assert_private_directory(original, reason="unsafe_generation_directory")
             if not os.path.samestat(observed, current):
                 raise BackupError("generation_changed")
-            _regular(generation / child)
-            (generation / child).unlink()
-        generation.rmdir()
+            original.rename(retiring)
+            _fsync_dir(namespace)
+        for child in sorted(remaining, key=lambda key: key == "manifest.json"):
+            current = _assert_private_directory(retiring, reason="unsafe_generation_directory")
+            if not os.path.samestat(observed, current):
+                raise BackupError("generation_changed")
+            _regular(retiring / child)
+            (retiring / child).unlink()
+        current = _assert_private_directory(retiring, reason="unsafe_generation_directory")
+        if not os.path.samestat(observed, current):
+            raise BackupError("generation_changed")
+        retiring.rmdir()
     _fsync_dir(namespace)
 
 
@@ -1075,6 +1124,9 @@ def run_periodic_backup(
                 "history": history[:keep],
                 "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
             }
+            pending = history[keep:] + _pending_retention(namespace, prior)
+            if pending:
+                pointer["pending"] = pending
             temporary = f".pointer-{uuid.uuid4().hex}"
             _write_new_private_json(namespace, temporary, pointer)
             if _read_private_json(namespace, temporary) != pointer or read_verified_pointer(snapshot) != prior:
@@ -1082,7 +1134,7 @@ def run_periodic_backup(
             os.replace(namespace / temporary, namespace / _POINTER)
             _fsync_dir(namespace)
             _call_fault(fault_hook, "after_pointer_durable_before_retention", snapshot)
-            _retention(snapshot, namespace, pointer, history[keep:])
+            _retention(snapshot, namespace, pointer)
             return pointer
     finally:
         if os.path.lexists(stage):

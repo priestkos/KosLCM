@@ -324,8 +324,14 @@ snapshot and referenced message/tool-call JSON payloads. A missing or invalid
 payload prevents publication. Limits: 256 MiB per payload, 1 MiB per metadata
 file. A private `lcm-<source digest>` directory holds generation directories
 and an atomically replaced `latest-good.json`. Only after checking the new
-pointer does retention prune older verified generations. Unrecognized,
-damaged or interrupted entries may remain for manual review. The pointer and
+pointer does retention prune older verified generations. The pointer's optional
+`pending` list records expired generations. If cleanup stops, the next publication
+retries tracked deletions, including partial `.deleting-generation-*` folders.
+Completed entries drop off at the next publication. Unrecognized, damaged or
+previously untracked entries may remain for manual review. Do not remove them
+or edit the pointer to force a retry. Older versions reject pointers containing
+`pending`; disable publishing before a downgrade and use a separate private
+backup destination for the older version. The pointer and
 hashes detect accidental changes, not malicious same-user writers. This is
 not a power-loss guarantee, coordinated multi-process snapshot, or automatic
 restore service.
