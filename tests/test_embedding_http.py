@@ -94,6 +94,46 @@ class EmbeddingHttpTests(unittest.TestCase):
         self.assertEqual(calls, [429, 200])
         self.assertTrue(success.closed)
 
+    def test_blocked_open_is_bounded_and_late_response_is_isolated(self):
+        release = threading.Event()
+        late = BytesIO(b'late')
+        fresh = BytesIO(b'fresh')
+        workers = []
+
+        def delayed_open(request, timeout):
+            if request.full_url.endswith('/slow'):
+                workers.append(threading.current_thread())
+                release.wait(1)
+                response = late
+            else:
+                response = fresh
+            response.status = 200
+            response.headers = {}
+            return response
+
+        with (
+            patch.object(urllib.request, 'build_opener', return_value=SimpleNamespace(open=delayed_open)),
+            patch.object(provider, '_HTTP_WORKER_SLOTS', threading.BoundedSemaphore(2)),
+        ):
+            try:
+                start = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    post('http://127.0.0.1/slow', timeout=0.05)
+                self.assertLess(time.monotonic() - start, 0.5)
+                self.assertEqual(len(workers), 1)
+                self.assertEqual(post('http://127.0.0.1/fast').body, b'fresh')
+                with self.assertRaises(TimeoutError):
+                    post('http://127.0.0.1/slow', timeout=0.05)
+                with self.assertRaisesRegex(TimeoutError, 'capacity exhausted'):
+                    post('http://127.0.0.1/slow', timeout=0.05)
+                self.assertEqual(len(workers), 2)
+            finally:
+                release.set()
+                for worker in workers:
+                    if worker is not threading.current_thread():
+                        worker.join(1)
+        self.assertTrue(late.closed and fresh.closed)
+
     def test_open_time_is_charged_and_expired_response_closed(self):
         clock = SimpleNamespace(monotonic=lambda: now)
         now = 0

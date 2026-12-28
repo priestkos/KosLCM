@@ -294,9 +294,16 @@ def _run_blocking_with_deadline(
     if budget <= 0:
         raise EmbeddingProviderError(f"{provider} operation deadline exceeded")
     deadline = time.monotonic() + budget
-    worker_slots = _LOCAL_EMBED_WORKER_SLOTS
+    return _run_worker(call, deadline, provider, _LOCAL_EMBED_WORKER_SLOTS, EmbeddingProviderError)
+
+
+def _run_worker(call: Callable[[], Any], deadline: float, provider: str,
+                worker_slots: threading.BoundedSemaphore, error: type[Exception]) -> Any:
+    budget = deadline - time.monotonic()
+    if budget <= 0:
+        raise error(f"{provider} operation deadline exceeded")
     if not worker_slots.acquire(timeout=budget):
-        raise EmbeddingProviderError(f"{provider} worker capacity exhausted")
+        raise error(f"{provider} worker capacity exhausted")
     result: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
 
     def run() -> None:
@@ -307,20 +314,20 @@ def _run_blocking_with_deadline(
         finally:
             # A timed-out caller deliberately leaves the slot held until its
             # daemon worker really exits. Repeated timeouts therefore cannot
-            # accumulate an unbounded number of live local encoders.
+            # accumulate an unbounded number of live workers.
             worker_slots.release()
 
-    worker = threading.Thread(
-        target=run, name=f"lcm-{provider.lower()}-embedding", daemon=True
-    )
     try:
+        worker = threading.Thread(
+            target=run, name=f"lcm-{provider.lower()}-embedding", daemon=True
+        )
         worker.start()
     except BaseException:
         worker_slots.release()
         raise
     worker.join(max(0.0, deadline - time.monotonic()))
     if worker.is_alive():
-        raise EmbeddingProviderError(f"{provider} operation deadline exceeded")
+        raise error(f"{provider} operation deadline exceeded")
     ok, value = result.get_nowait()
     if not ok:
         raise value
@@ -402,6 +409,9 @@ def _read_http_body(response: Any, limit: int, deadline: float) -> bytes:
             timer.join()
 
 
+_HTTP_WORKER_SLOTS = threading.BoundedSemaphore(8)
+
+
 def _default_http_transport(
     *,
     url: str,
@@ -411,6 +421,32 @@ def _default_http_transport(
 ) -> HttpResponse:
     """POST JSON using urllib while preserving HTTP error response bodies."""
     deadline = time.monotonic() + timeout
+    diagnostic: HttpResponse | None = None
+
+    def send() -> HttpResponse:
+        nonlocal diagnostic
+        try:
+            return _post_json(url, payload, headers, deadline)
+        except urllib.error.HTTPError as exc:
+            with exc:
+                # Publish authoritative status before reading optional diagnostics.
+                diagnostic = HttpResponse(status=int(exc.code), headers=dict(exc.headers or {}), body=b"")
+                try:
+                    body = _read_http_body(exc, 64 * 1024, deadline)
+                except OSError:
+                    return diagnostic
+                return HttpResponse(status=diagnostic.status, headers=diagnostic.headers, body=body)
+
+    try:
+        return _run_worker(send, deadline, "HTTP", _HTTP_WORKER_SLOTS, TimeoutError)
+    except TimeoutError:
+        if diagnostic is not None:
+            return diagnostic
+        raise
+
+
+def _post_json(url: str, payload: Mapping[str, Any], headers: Mapping[str, str],
+               deadline: float) -> HttpResponse:
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -432,20 +468,10 @@ def _default_http_transport(
                 body=_read_http_body(response, _response_limit(payload), deadline),
             )
     except urllib.error.HTTPError as exc:
-        with exc:
-            if authenticated and 300 <= exc.code < 400:
+        if authenticated and 300 <= exc.code < 400:
+            with exc:
                 return HttpResponse(status=int(exc.code), headers={}, body=b"")
-            try:
-                # Diagnostics alone need at most 64 KiB. Keep authoritative
-                # status and Retry-After even if the body cannot be used.
-                body = _read_http_body(exc, 64 * 1024, deadline)
-            except OSError:
-                body = b""
-            return HttpResponse(
-                status=int(exc.code),
-                headers=dict(exc.headers.items()) if exc.headers else {},
-                body=body,
-            )
+        raise
 
 
 @dataclass
