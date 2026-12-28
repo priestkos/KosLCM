@@ -1313,14 +1313,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         try:
             parsed_context_length = int(context_length)
         except (TypeError, ValueError):
-            logger.debug("LCM ignored invalid %s context_length: %r", source, context_length)
+            logger.debug("LCM ignored invalid %s context_length", source)
             return False
         if parsed_context_length <= 0:
-            logger.debug(
-                "LCM cleared non-positive %s context_length: %r",
-                source,
-                context_length,
-            )
+            logger.debug("LCM cleared non-positive %s context_length", source)
             self.raw_context_length = 0
             self.context_length = 0
             self.effective_context_length_cap = None
@@ -2639,10 +2635,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             try:
                 parsed_context_length = int(incoming_context_length)
             except (TypeError, ValueError):
-                logger.debug(
-                    "LCM ignored invalid session-start context_length: %r",
-                    incoming_context_length,
-                )
+                logger.debug("LCM ignored invalid session-start context_length")
                 self._update_model_pending_session_start = False
                 return
             if parsed_context_length <= 0:
@@ -2652,10 +2645,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         ignore_empty_optional=True,
                     ):
                         logger.debug(
-                            "LCM ignored missing session-start context_length=%r for model=%s; active update_model context_length=%s",
-                            incoming_context_length,
-                            self.model or str(kwargs.get("model") or ""),
-                            self.context_length,
+                            "LCM ignored missing session-start context_length; keeping update_model window"
                         )
                     else:
                         logger.warning(
@@ -2673,11 +2663,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     and parsed_context_length not in {self.context_length, self.raw_context_length}
                 ):
                     logger.warning(
-                        "LCM ignored stale session-start context_length=%s for model=%s; active update_model raw_context_length=%s effective_context_length=%s",
-                        parsed_context_length,
-                        self.model or str(kwargs.get("model") or ""),
-                        self.raw_context_length,
-                        self.context_length,
+                        "LCM ignored stale session-start context_length; keeping update_model window"
                     )
                     self._update_model_pending_session_start = False
                     return
@@ -7491,9 +7477,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 caps.append(reserve_cap)
             else:
                 logger.warning(
-                    "LCM reserve_tokens_floor=%d disables reserve-based assembly cap because context_length=%d",
+                    "LCM reserve_tokens_floor=%d disables reserve-based assembly cap because it meets or exceeds the context window",
                     self._config.reserve_tokens_floor,
-                    self.context_length,
                 )
 
         if not caps:
