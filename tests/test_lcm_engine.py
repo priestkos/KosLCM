@@ -12238,6 +12238,48 @@ class TestStoreIdMapping:
         finally:
             esc._call_llm_for_summary = original_fn
 
+    def test_lineage_scan_refuses_partial_window(self, engine, monkeypatch):
+        active = {"role": "user", "content": "repeat"}
+        fetched = 0
+
+        def rows(*args, after, limit):
+            nonlocal fetched
+            page = [dict(active, store_id=i) for i in range(after + 1, min(after + limit, 70000) + 1)]
+            fetched += len(page)
+            return page
+
+        monkeypatch.setattr(engine._store, "replay_rows", rows)
+        with pytest.raises(RuntimeError, match="lineage scan limit"):
+            engine._get_store_id_map_for_messages([active])
+        assert 10000 < fetched < 70000
+
+    def test_lineage_scan_rejects_nonadvancing_page(self, engine, monkeypatch):
+        active = {"role": "user", "content": "repeat"}
+        pages = iter([[dict(active, store_id=1)], [dict(active, store_id=1)], []])
+        monkeypatch.setattr(engine._store, "replay_rows", lambda *args, **kwargs: next(pages))
+        with pytest.raises(RuntimeError, match="lineage cursor"):
+            engine._get_store_id_map_for_messages([active])
+
+    def test_lineage_scan_releases_old_pages(self, engine, monkeypatch):
+        import weakref
+
+        class Row(dict):
+            pass
+
+        first = Row(role="user", content="first", store_id=1)
+        ref = weakref.ref(first)
+        pages = [[first], [{"role": "user", "content": "last", "store_id": 2}]]
+        del first
+
+        def rows(*args, after, limit):
+            if after == 2:
+                assert ref() is None
+                return []
+            return pages.pop(0)
+
+        monkeypatch.setattr(engine._store, "replay_rows", rows)
+        assert engine._get_store_ids_for_messages([{"role": "user", "content": "last"}]) == [2]
+
     def test_singleton_externalized_placeholder_does_not_skip_later_visible_row(self, engine):
         placeholder = (
             "[Externalized payload: kind=raw_payload; role=user; "

@@ -22,6 +22,8 @@ import hashlib
 import json
 import sqlite3
 import re
+from bisect import bisect_right
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -1127,209 +1129,119 @@ class ReconcileMixin:
         synthetic/carry-over and left unmapped so they cannot steal later stored
         literal copies with the same content.
         """
-        candidates: list[Dict[str, Any]] = []
-        next_candidate_after = self._last_compacted_store_id
+        # Incomplete counts can silently assign synthetic messages real source
+        # IDs. Abort rather than returning a partial (or deceptively empty) map.
+        row_limit = 65_536
+        if len(messages) > row_limit:
+            raise RuntimeError("LCM lineage scan limit exceeded")
+        if not messages:
+            self._current_compress_placeholder_identity_counts = {}
+            return {}
+
+        def match_key(identity):
+            # Exact matches also have identical cleanup results. Where cleanup
+            # removes a message entirely, only an exact match is admissible.
+            cleaned = self._active_cleanup_replay_identity(identity)
+            return (False, identity) if cleaned is None else (True, cleaned)
+
+        identities = [self._message_replay_identity(msg) for msg in messages]
+        keys = {identity: match_key(identity) for identity in set(identities)}
+        positions: dict[tuple, list[int]] = {key: [] for key in keys.values()}
+        placeholders = [
+            self._raw_externalized_placeholder_replay_identity(msg)
+            if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(
+                normalize_content_value(msg.get("content")) or ""
+            ) else None
+            for msg in messages
+        ]
+        counts = Counter(raw for raw in placeholders if raw is not None)
+        raw_positions: dict[tuple, list[int]] = {raw: [] for raw in counts}
+        frontier = self._last_compacted_store_id
+        after = frontier
+        scanned = 0
         while True:
-            page = self._store.replay_rows(self._session_id, self._conversation_id,
-                                           after=next_candidate_after, limit=10000)
+            page = self._store.replay_rows(
+                self._session_id, self._conversation_id, after=after,
+                limit=min(256, row_limit + 1 - scanned),
+            )
             if not page:
                 break
-            candidates.extend(page)
-            next_candidate_after = page[-1]["store_id"]
-        active_identity_counts: dict[tuple[Any, ...], int] = {}
-        for msg in messages:
-            identity = self._message_replay_identity(msg)
-            active_identity_counts[identity] = active_identity_counts.get(identity, 0) + 1
-        stored_identity_counts: dict[tuple[Any, ...], int] = {}
-        stored_cleanup_identity_counts: dict[tuple[Any, ...], int] = {}
-        # Capture each candidate's identity (and its cleanup variant) here - both
-        # are already computed for the counts below, so this adds no work. The
-        # match-probe loops reuse them instead of recomputing
-        # _message_replay_identity(stored_row=True) for every (message, probe)
-        # pair. That call is expensive when a stored row carries an externalized
-        # payload (JSON canonicalization + a payload-file read), so eliminating
-        # the O(candidates^2) recomputes removes repeated disk reads on
-        # tool-output-heavy histories. Raw-placeholder identities stay lazy (see
-        # the memo below) since most rows never need them.
-        stored_identities: list[tuple[Any, ...]] = []
-        stored_cleanup_identities: list[Optional[tuple[Any, ...]]] = []
-        for stored in candidates:
-            identity = self._message_replay_identity(stored, stored_row=True)
-            stored_identities.append(identity)
-            cleanup_identity = self._active_cleanup_replay_identity(identity)
-            stored_cleanup_identities.append(cleanup_identity)
-            stored_identity_counts[identity] = stored_identity_counts.get(identity, 0) + 1
-            if cleanup_identity is not None:
-                stored_cleanup_identity_counts[cleanup_identity] = (
-                    stored_cleanup_identity_counts.get(cleanup_identity, 0) + 1
-                )
+            scanned += len(page)
+            if scanned > row_limit:
+                raise RuntimeError("LCM lineage scan limit exceeded")
+            for stored in page:
+                store_id = stored["store_id"]
+                if type(store_id) is not int or store_id <= after:
+                    raise RuntimeError("LCM lineage cursor did not advance")
+                after = store_id
+                key = match_key(self._message_replay_identity(stored, stored_row=True))
+                if key in positions:
+                    positions[key].append(store_id)
+                if raw_positions:
+                    raw = self._raw_externalized_placeholder_replay_identity(stored)
+                    if raw in raw_positions:
+                        raw_positions[raw].append(store_id)
 
-        # Lazily memoize raw-placeholder identities: only the placeholder-ref
-        # paths need them, and most histories have few (or none), so computing
-        # them on demand keeps the common case free.
-        _raw_placeholder_identity_cache: dict[int, tuple[str, str, str, str]] = {}
+        surplus = Counter(identities)
+        for identity, key in keys.items():
+            surplus[identity] -= len(positions[key])
+        generated = getattr(self, "_generated_ignored_active_replay_placeholder_message_ids", set())
+        skip = set()
+        for msg, identity in zip(messages, identities):
+            if id(msg) in generated and surplus[identity] > 0:
+                skip.add(id(msg))
+                surplus[identity] -= 1
 
-        def stored_raw_placeholder_identity(probe_idx: int) -> tuple[str, str, str, str]:
-            cached = _raw_placeholder_identity_cache.get(probe_idx)
-            if cached is None:
-                cached = self._raw_externalized_placeholder_replay_identity(candidates[probe_idx])
-                _raw_placeholder_identity_cache[probe_idx] = cached
-            return cached
-        active_surplus_skips: dict[tuple[Any, ...], int] = {}
-        generated_surplus_skip_message_ids: set[int] = set()
-        generated_placeholder_message_ids = getattr(
-            self,
-            "_generated_ignored_active_replay_placeholder_message_ids",
-            set(),
-        )
-        for identity, active_count in active_identity_counts.items():
-            wanted_cleanup_identity = self._active_cleanup_replay_identity(identity)
-            stored_exact = stored_identity_counts.get(identity, 0)
-            stored_cleanup = 0
-            if wanted_cleanup_identity is not None:
-                stored_cleanup = stored_cleanup_identity_counts.get(wanted_cleanup_identity, 0)
-            stored_available = max(stored_exact, stored_cleanup)
-            if active_count > stored_available:
-                surplus_count = active_count - stored_available
-                for msg in messages:
-                    if surplus_count <= 0:
-                        break
-                    if id(msg) not in generated_placeholder_message_ids:
-                        continue
-                    if self._message_replay_identity(msg) != identity:
-                        continue
-                    generated_surplus_skip_message_ids.add(id(msg))
-                    surplus_count -= 1
-                if surplus_count > 0:
-                    active_surplus_skips[identity] = surplus_count
+        def next_match(index, cursor, used):
+            identity = identities[index]
+            if id(messages[index]) in skip:
+                return None
+            if used[identity] < surplus[identity]:
+                used[identity] += 1
+                return None
+            ids = positions[keys[identity]]
+            pos = bisect_right(ids, cursor)
+            return ids[pos] if pos < len(ids) else None
 
-        placeholder_identity_counts: dict[tuple[str, str, str, str], int] = {}
-        for msg in messages:
-            msg_content = normalize_content_value(msg.get("content")) or ""
-            if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
-                raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
-                placeholder_identity_counts[raw_identity] = placeholder_identity_counts.get(raw_identity, 0) + 1
-        self._current_compress_placeholder_identity_counts = placeholder_identity_counts
+        # Only singleton placeholders require lookahead. Bound even adversarial
+        # duplicate runs; each suffix probe uses indexed, not linear, lookups.
+        remaining_work = 1_000_000
+        used = Counter()
 
-        def find_raw_placeholder_match_index(
-            raw_identity: tuple[str, str, str, str],
-            start_idx: int,
-        ) -> int | None:
-            probe_idx = start_idx
-            while probe_idx < len(candidates):
-                if stored_raw_placeholder_identity(probe_idx) == raw_identity:
-                    return probe_idx
-                probe_idx += 1
-            return None
+        def suffix(start, cursor):
+            nonlocal remaining_work
+            remaining_work -= len(messages) - start + len(used)
+            if remaining_work < 0:
+                raise RuntimeError("LCM lineage scan limit exceeded during lookahead")
+            local_used = used.copy()
+            matched = set()
+            for index in range(start, len(messages)):
+                ids = raw_positions.get(placeholders[index], ())
+                pos = bisect_right(ids, cursor)
+                match = ids[pos] if pos < len(ids) else next_match(index, cursor, local_used)
+                if match is not None:
+                    matched.add(id(messages[index]))
+                    cursor = match
+            return matched
 
-        def find_message_match_index(msg: Dict[str, Any], start_idx: int) -> int | None:
-            msg_content = normalize_content_value(msg.get("content")) or ""
-            if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
-                raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
-                raw_match_idx = find_raw_placeholder_match_index(raw_identity, start_idx)
-                if raw_match_idx is not None:
-                    return raw_match_idx
-
-            message_identity = self._message_replay_identity(msg)
-            wanted_cleanup_identity = self._active_cleanup_replay_identity(message_identity)
-            probe_idx = start_idx
-            while probe_idx < len(candidates):
-                stored_identity = stored_identities[probe_idx]
-                if stored_identity == message_identity:
-                    return probe_idx
-                if (
-                    wanted_cleanup_identity is not None
-                    and stored_cleanup_identities[probe_idx] == wanted_cleanup_identity
-                ):
-                    return probe_idx
-                probe_idx += 1
-            return None
-
-        def matched_remaining_message_ids(
-            message_start_idx: int,
-            start_store_idx: int,
-            surplus_skips: dict[tuple[Any, ...], int],
-        ) -> set[int]:
-            matched_message_ids: set[int] = set()
-            local_surplus_skips = dict(surplus_skips)
-            probe_idx = start_store_idx
-            for remaining_msg in messages[message_start_idx:]:
-                msg_content = normalize_content_value(remaining_msg.get("content")) or ""
-                if (
-                    remaining_msg.get("store_id") is None
-                    and self._content_has_externalized_placeholder_ref(msg_content)
-                ):
-                    raw_identity = self._raw_externalized_placeholder_replay_identity(remaining_msg)
-                    raw_match_idx = find_raw_placeholder_match_index(raw_identity, probe_idx)
-                    if raw_match_idx is not None:
-                        matched_message_ids.add(id(remaining_msg))
-                        probe_idx = raw_match_idx + 1
-                        continue
-                message_identity = self._message_replay_identity(remaining_msg)
-                if id(remaining_msg) in generated_surplus_skip_message_ids:
-                    continue
-                surplus = local_surplus_skips.get(message_identity, 0)
-                if surplus > 0:
-                    local_surplus_skips[message_identity] = surplus - 1
-                    continue
-                match_idx = find_message_match_index(remaining_msg, probe_idx)
-                if match_idx is None:
-                    continue
-                matched_message_ids.add(id(remaining_msg))
-                probe_idx = match_idx + 1
-            return matched_message_ids
-
-        ids_by_message_id: dict[int, int] = {}
-        store_idx = 0
-        for msg_idx, msg in enumerate(messages):
-            msg_content = normalize_content_value(msg.get("content")) or ""
-            if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
-                raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
-                if placeholder_identity_counts.get(raw_identity, 0) > 1:
-                    match_idx = find_raw_placeholder_match_index(raw_identity, store_idx)
-                    if match_idx is not None:
-                        ids_by_message_id[id(msg)] = candidates[match_idx]["store_id"]
-                        store_idx = match_idx + 1
-                else:
-                    # Prefer a later duplicate only when it does not orphan
-                    # later active messages that still need monotonic mapping.
-                    first_match_idx = find_raw_placeholder_match_index(raw_identity, store_idx)
-                    if first_match_idx is not None:
-                        baseline_suffix_ids = matched_remaining_message_ids(
-                            msg_idx + 1,
-                            first_match_idx + 1,
-                            active_surplus_skips,
-                        )
-                    else:
-                        baseline_suffix_ids = set()
-                    probe_idx = len(candidates) - 1
-                    while first_match_idx is not None and probe_idx >= first_match_idx:
-                        stored = candidates[probe_idx]
-                        if stored_raw_placeholder_identity(probe_idx) == raw_identity:
-                            candidate_suffix_ids = matched_remaining_message_ids(
-                                msg_idx + 1,
-                                probe_idx + 1,
-                                active_surplus_skips,
-                            )
-                            if not baseline_suffix_ids.issubset(candidate_suffix_ids):
-                                probe_idx -= 1
-                                continue
-                            ids_by_message_id[id(msg)] = stored["store_id"]
-                            store_idx = probe_idx + 1
+        result = {}
+        cursor = frontier
+        for index, msg in enumerate(messages):
+            raw = placeholders[index]
+            ids = raw_positions.get(raw, ())
+            pos = bisect_right(ids, cursor)
+            if pos < len(ids):
+                match = ids[pos]
+                if counts[raw] == 1 and pos + 1 < len(ids):
+                    # Prefer the latest duplicate that preserves all suffix IDs.
+                    baseline = suffix(index + 1, match)
+                    for candidate in reversed(ids[pos + 1:]):
+                        if baseline <= suffix(index + 1, candidate):
+                            match = candidate
                             break
-                        probe_idx -= 1
-                if id(msg) in ids_by_message_id:
-                    continue
-            message_identity = self._message_replay_identity(msg)
-            if id(msg) in generated_surplus_skip_message_ids:
-                continue
-            surplus = active_surplus_skips.get(message_identity, 0)
-            if surplus > 0:
-                active_surplus_skips[message_identity] = surplus - 1
-                continue
-            match_idx = find_message_match_index(msg, store_idx)
-            if match_idx is not None:
-                ids_by_message_id[id(msg)] = candidates[match_idx]["store_id"]
-                store_idx = match_idx + 1
-
-        return ids_by_message_id
+            else:
+                match = next_match(index, cursor, used)
+            if match is not None:
+                result[id(msg)] = cursor = match
+        self._current_compress_placeholder_identity_counts = dict(counts)
+        return result
