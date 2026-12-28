@@ -8,13 +8,21 @@ or install packages to make an assurance tool pass.
 
 The authoritative, versioned contract is
 [`dependency-contract.json`](../dependency-contract.json). Contract version
-`1.0.5` supports:
+`1.1.0` supports:
 
-- Hermes Agent `>=0.16,<1`
+- Hermes Agent `>=0.16,<2` with the required host APIs
 - Python 3.11, 3.12, 3.13, and 3.14 (the CI matrix)
 - the required `agent` host API
 - explicitly listed compatibility-path and optional feature imports, with the
   imported API each host-resolved version must provide
+
+The range is a compatibility policy, not a test matrix for every release.
+The Windows Hermes Agent 1.1.1 check used the packaged host's plugin manager,
+an isolated home and a synthetic session. Registration, repeated ingestion of
+one message, SQLite row count and positive and negative `lcm_grep` queries
+were checked. This did not exercise remote providers or live compaction.
+Use the packaged CLI's `hermes --version` for the host release. Distribution
+metadata in `--report-environment` can refer to a different version.
 
 The Hermes-LCM maintainers own contract updates. Increment the contract version
 and review the boundary whenever a scanned runtime import, supported Python or
