@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import socket
 import threading
 import time
 import urllib.error
@@ -18,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from functools import partial
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 
@@ -333,6 +335,73 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+class _DiscardRedirectBody(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = super().redirect_request(req, fp, code, msg, headers, newurl)
+        # urllib otherwise buffers the discarded response before following Location.
+        fp.close()
+        return target
+
+
+def _response_limit(payload: Mapping[str, Any]) -> int:
+    # Allow 128 KiB per vector (4096 dimensions at ~30 bytes per JSON
+    # number plus metadata). Contextual requests return one vector per
+    # chunk, not per document. Keep small queries and reranks at 1 MiB.
+    if "inputs" in payload:
+        count = sum(len(group) for group in payload["inputs"])
+        count = min(count, _VOYAGE_CONTEXT_MAX_REQUEST_CHUNKS)
+    else:
+        count = min(len(payload.get("input", ())), _VOYAGE_MAX_BATCH_ITEMS)
+    return max(1024 * 1024, count * 128 * 1024)
+
+
+def _read_http_body(response: Any, limit: int, deadline: float) -> bytes:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Embedding response deadline exceeded")
+
+    # urllib wraps HTTPResponse once more for errors. A socket inactivity
+    # timeout alone cannot interrupt trickling chunk headers or trailers.
+    stream = response.fp if isinstance(response, urllib.error.HTTPError) else response
+    raw = getattr(getattr(stream, "fp", None), "raw", None)
+    sock = getattr(raw, "_sock", None)
+
+    def interrupt() -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # EOF may already have closed the socket.
+
+    timer = threading.Timer(remaining, interrupt) if sock is not None else None
+    if timer is not None:
+        timer.start()
+    try:
+        read = getattr(response, "read1", response.read)
+        body = bytearray()
+        while time.monotonic() < deadline:
+            try:
+                chunk = read(min(65536, limit + 1 - len(body)))
+            except (OSError, HTTPException) as exc:
+                # Deadline shutdown can surface as a reset or incomplete chunk.
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Embedding response deadline exceeded") from exc
+                raise OSError("Failed to read embedding response") from exc
+            if time.monotonic() >= deadline:
+                break
+            if not chunk:
+                if getattr(stream, "length", None):
+                    raise OSError("Incomplete embedding response")
+                return bytes(body)
+            if len(body) + len(chunk) > limit:
+                raise OSError("Embedding response exceeds size limit")
+            body.extend(chunk)
+        raise TimeoutError("Embedding response deadline exceeded")
+    finally:
+        if timer is not None:
+            timer.cancel()
+            timer.join()
+
+
 def _default_http_transport(
     *,
     url: str,
@@ -341,6 +410,7 @@ def _default_http_transport(
     timeout: float,
 ) -> HttpResponse:
     """POST JSON using urllib while preserving HTTP error response bodies."""
+    deadline = time.monotonic() + timeout
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -349,26 +419,32 @@ def _default_http_transport(
     )
     authenticated = request.has_header("Authorization")
     # Voyage embedding (both endpoints) and reranking share this transport.
-    # Keep the ordinary unauthenticated Ollama path unchanged.
-    open_request = (
-        urllib.request.build_opener(_NoRedirectHandler()).open
-        if authenticated else urllib.request.urlopen
-    )
+    redirect = _NoRedirectHandler() if authenticated else _DiscardRedirectBody()
+    open_request = urllib.request.build_opener(redirect).open
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Embedding request deadline exceeded")
     try:
-        with open_request(request, timeout=timeout) as response:
+        with open_request(request, timeout=remaining) as response:
             return HttpResponse(
                 status=int(response.status),
                 headers=dict(response.headers.items()),
-                body=response.read(),
+                body=_read_http_body(response, _response_limit(payload), deadline),
             )
     except urllib.error.HTTPError as exc:
         with exc:
             if authenticated and 300 <= exc.code < 400:
                 return HttpResponse(status=int(exc.code), headers={}, body=b"")
+            try:
+                # Diagnostics alone need at most 64 KiB. Keep authoritative
+                # status and Retry-After even if the body cannot be used.
+                body = _read_http_body(exc, 64 * 1024, deadline)
+            except OSError:
+                body = b""
             return HttpResponse(
                 status=int(exc.code),
                 headers=dict(exc.headers.items()) if exc.headers else {},
-                body=exc.read(),
+                body=body,
             )
 
 
