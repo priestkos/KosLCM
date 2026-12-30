@@ -16,6 +16,10 @@ If optional slash commands are enabled, `/lcm status` and `/lcm doctor` expose t
 
 Use the affected profile’s `logs/agent.log`. Match `context compression started`, the commit or timeout, and `Turn timing` by session ID. Separate time before `http_send` from time to `first_delta`. Compare `Auxiliary compression: using` with the expected route; `auto` need not stay on one model. In `lcm.db` read `summary_nodes` by session, creation time, depth, source IDs and output size. A leaf and subsequent merges can run serially. Untagged auxiliary lines may belong to another chat. A saved node does not prove the host committed the new prompt.
 
+## Summary retention
+
+Treat `LCM reduced`, `LCM incomplete`, or a deterministic truncation marker as a reason to expand the original evidence before relying on an instruction, permission or exact value. An excerpt is not fresh approval. Inspect `LCM emergency` warnings even if a tiny budget left no room for a marker. Distinguish a skipped background call from a rejected result: both retain source nodes. Test oversized responses, provider length stops and missing middle restrictions separately; passing a few keyword checks does not establish completeness.
+
 ## Safe mutation order
 
 For cleanup, repair, source normalization, or rotate:

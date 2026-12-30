@@ -41,6 +41,10 @@ from .engine_registry import (
 from .escalation import (
     SummaryCircuitBreaker,
     SummarySpendGuard,
+    _reduce_summary,
+    incomplete_summary,
+    missing_evidence,
+    protected_tokens,
     summarize_with_escalation,
 )
 from .externalize import (
@@ -2101,6 +2105,30 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         "message_count": len(attempt_chunk),
                     },
                 )
+                # Check sanitized user evidence BEFORE the serialization length cut.
+                evidence = []
+                for message in attempt_chunk:
+                    if (message.get("role") != "user" or message.get("_compressed_summary")
+                            or self._preserved_objective_context_content(message)
+                            or self._is_preserved_todo_context_message(message)
+                            or self._matches_ignore_message_patterns(message)):
+                        continue
+                    value = redact_sensitive_value(
+                        message.get("content") or "", self._config, parse_json_strings=False,
+                    )
+                    user_text = sanitize_pre_compaction_content(value)
+                    evidence.extend(missing_evidence(user_text, summary_text))
+                if evidence:
+                    quotes = "\n".join(
+                        "Historical user excerpt (verify via lcm_expand): " + json.dumps(unit, ensure_ascii=False)
+                        for unit in dict.fromkeys(evidence)
+                    )
+                    limit = min(token_budget, max(1, source_tokens - 1))
+                    if level == 2:
+                        limit = min(limit, max(1, int(token_budget * self._config.l2_budget_ratio)))
+                    elif level == 3:
+                        limit = min(limit, max(1, self._config.l3_truncate_tokens))
+                    summary_text = _reduce_summary(summary_text + "\n" + quotes, limit)
                 return attempt_chunk, source_tokens, summary_text, level, attempt_number
             except Exception as exc:
                 if attempt_number >= max_attempts or not self._is_retry_worthy_leaf_summary_error(exc):
@@ -6797,6 +6825,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         source_tokens = sum(node.token_count for node in nodes)
         token_budget = min(max(1000, int(source_tokens * 0.40)),
                            max(1, self._config.summary_max_tokens))
+        if background and (
+            incomplete_summary(combined_text) or protected_tokens(combined_text) >= token_budget
+        ):
+            logger.info("LCM deferred merge skipped: incomplete source or protected evidence fills budget")
+            return source_tokens, 0, 0
         timeout_seconds = self._config.summary_timeout_ms / 1000
         if deadline is not None:
             remaining_seconds = deadline - time.monotonic()
@@ -6823,9 +6856,25 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 "source_depth": depth,
             },
         )
-        if background and (level == 3 or not summary_text.strip() or count_tokens(summary_text) >= source_tokens):
+        if background and (
+            level == 3 or not summary_text.strip()
+            or count_tokens(summary_text) >= source_tokens
+            or count_tokens(summary_text) > token_budget
+            or incomplete_summary(summary_text) or incomplete_summary(combined_text)
+            or missing_evidence(combined_text, summary_text)
+        ):
             logger.info("LCM deferred merge kept originals: no useful model summary")
             return source_tokens, 0, level
+        if not background:
+            missing = missing_evidence(combined_text, summary_text)
+            if missing or incomplete_summary(combined_text):
+                evidence = "\n".join(
+                    "Historical excerpt: " + json.dumps(unit, ensure_ascii=False) for unit in missing
+                )
+                summary_text = _reduce_summary(
+                    "[LCM incomplete; expand with lcm_expand before acting]\n" + summary_text + "\n" + evidence,
+                    min(token_budget, max(1, source_tokens - 1)),
+                )
         earliest_at, latest_at = self._dag.get_source_time_window(
             [node.node_id for node in nodes]
         )

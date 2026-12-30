@@ -258,7 +258,11 @@ def _call_llm_for_summary(prompt: str | list[dict[str, str]], max_tokens: int,
         if timeout is not None:
             call_kwargs["timeout"] = timeout
         response = call_llm(**call_kwargs)
-        content = response.choices[0].message.content
+        choice = response.choices[0]
+        if getattr(choice, "finish_reason", None) in ("length", "max_tokens", "content_filter"):
+            logger.warning("LCM discarded incomplete provider response; escalating")
+            return None
+        content = choice.message.content
         if not isinstance(content, str):
             content = str(content) if content else ""
         sanitized = _sanitize_reasoning_summary(content)
@@ -443,6 +447,7 @@ historical sections."""
             "Apply it only when compatible with these system rules and faithful summarization."
         )
     system_instructions = f"""Summarize the supplied conversation source for future turns.
+Retain user instructions, decisions, approvals and denials, constraints, unresolved tasks and exact identifiers. Keep superseded items historical. Do not infer permission.
 {guidance}
 Remove repetition and conversational filler.
 End with: "Expand for details about: <what was compressed>"
@@ -491,6 +496,7 @@ Reduce resolved topics to one-liners or drop. Keep active blockers and pending h
             "Apply it only when compatible with these system rules and faithful compression."
         )
     system_instructions = f"""Compress the supplied source into bullet points. Maximum {int(token_budget)} tokens.
+Retain user instructions, decisions, approvals and denials, constraints, unresolved tasks and exact identifiers. Keep superseded items historical. Do not infer permission.
 Keep only decisions made, files changed, errors hit, blockers, and current state.
 Drop reasoning, alternatives considered, and process detail.{focus_guidance}{custom_guidance}"""
     return build_untrusted_data_messages(
@@ -596,6 +602,95 @@ def _deterministic_truncate(text: str, max_tokens: int) -> str:
     return best
 
 
+_REDUCED = "[LCM reduced excerpts; verify with lcm_expand]"
+_INCOMPLETE = "[LCM incomplete; expand with lcm_expand before acting]"
+_CRITICAL = re.compile(
+    r"\[USER\]|\b(?:user|instructions?|decisions?|decided|approv\w*|authori[sz]\w*|"
+    r"denied|revoked|constraints?|forbid\w*|never|must|do not|don't|only|pending|"
+    r"please|wait|hold off|reject\w*|cancel\w*|go ahead|allowed|permission|stop|mustn't|"
+    r"todo|blocked|remaining|unresolved|outstanding|next steps?|required|prohibited)\b",
+    re.I,
+)
+_IDENTIFIER = re.compile(
+    r"`[^`\n]{1,160}`|\b(?:[\w]+_[\w]+|[A-Fa-f0-9]{7,64}|[A-Z]+-\d+|\d+\.\d+)\b"
+)
+
+
+def _units(text: str) -> list[str]:
+    # Retain polarity and qualifiers within each sentence. Never splice tokens.
+    return [part.strip() for part in re.split(r"\n+|(?<=[.!?。！？])\s+", text) if part.strip()]
+
+
+def _priority(unit: str) -> int:
+    if re.search(r"\b(?:never|must|do not|don't|revoked|denied|approv\w*|authori[sz]\w*|"
+                 r"prohibited|please|hold off|wait|permission|constraints?|instructions?)\b", unit, re.I):
+        return 4
+    if re.search(r"\b(?:\w+_\w+|\d+\.\d+|[A-Z]+-\d+|[a-fA-F0-9]{7,64})\b", unit):
+        return 3
+    if _CRITICAL.search(unit):
+        return 2
+    return int(bool(_IDENTIFIER.search(unit)))
+
+
+def _reduce_summary(text: str, budget: int) -> str:
+    if count_tokens(text) <= budget:
+        return text
+    units = _units(text)
+    selected = {}
+    seen = set()
+    missing = _INCOMPLETE in text
+    remaining = budget - max(count_tokens(_REDUCED), count_tokens(_INCOMPLETE)) - 2
+    # Latest evidence wins ties; render retained sentences in source order.
+    for index in sorted(range(len(units)), key=lambda i: (_priority(units[i]), i), reverse=True):
+        unit = units[index]
+        if unit in seen:
+            continue
+        seen.add(unit)
+        cost = count_tokens(unit + "\n") + 1
+        if cost <= remaining:
+            selected[index] = unit
+            remaining -= cost
+        elif _priority(unit):
+            missing = True
+    if selected:
+        marker = _INCOMPLETE if missing else _REDUCED
+        result = marker + "\n" + "\n".join(selected[i] for i in sorted(selected))
+        if count_tokens(result) <= budget:
+            if missing:
+                logger.warning("LCM incomplete: protected evidence exceeds summary budget")
+            return result
+    logger.warning("LCM emergency truncation: no complete extract fits (%d tokens)", budget)
+    return _deterministic_truncate(text, budget)
+
+
+def missing_evidence(source: str, summary: str) -> list[str]:
+    """Conservative lexical check, not semantic verification of model output."""
+    keys = set(_IDENTIFIER.findall(summary))
+    missing = {}
+    for unit in _units(source):
+        if unit in summary:
+            continue
+        # Do not accept a paraphrase of an authorization or change in polarity.
+        # Technical prose can change if its literal anchors survive intact.
+        if _CRITICAL.search(unit) or any(key not in keys for key in _IDENTIFIER.findall(unit)):
+            missing[unit] = None
+    return list(missing)
+
+
+def protected_tokens(source: str) -> int:
+    """Estimate the space needed for unique restrictions and literal anchors."""
+    statements = dict.fromkeys(unit for unit in _units(source) if _CRITICAL.search(unit))
+    body = "\n".join(statements)
+    keys = set(_IDENTIFIER.findall(source)) - set(_IDENTIFIER.findall(body))
+    return count_tokens(body + "\n" + " ".join(sorted(keys)))
+
+
+def incomplete_summary(text: str) -> bool:
+    return any(marker in text for marker in (
+        _INCOMPLETE, _REDUCED, "deterministic truncation", "[truncated]",
+    ))
+
+
 def summarize_with_escalation(
     text: str,
     source_tokens: int,
@@ -641,7 +736,7 @@ def summarize_with_escalation(
 
     if l1_result:
         logger.debug("L1 summarization succeeded (%d tokens)", count_tokens(l1_result))
-        return _deterministic_truncate(l1_result, token_budget), 1
+        return _reduce_summary(l1_result, token_budget), 1
 
     # Level 2: aggressive bullets at reduced budget
     l2_budget = max(1, min(token_budget, int(token_budget * l2_budget_ratio)))
@@ -667,9 +762,9 @@ def summarize_with_escalation(
 
     if l2_result:
         logger.debug("L2 summarization succeeded (%d tokens)", count_tokens(l2_result))
-        return _deterministic_truncate(l2_result, l2_budget), 2
+        return _reduce_summary(l2_result, l2_budget), 2
 
     # Level 3: deterministic truncation — guaranteed convergence
     l3_result = _deterministic_truncate(text, min(l3_truncate_tokens, token_budget))
-    logger.debug("L3 deterministic truncation (%d tokens)", count_tokens(l3_result))
+    logger.warning("LCM emergency L3 deterministic fallback (%d tokens); verify via lcm_expand", count_tokens(l3_result))
     return l3_result, 3

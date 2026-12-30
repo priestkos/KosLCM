@@ -842,9 +842,17 @@ original giant tool blob text directly; search summaries or refs instead.
 `LCM_SUMMARY_MAX_TOKENS` (default `4096`, positive integer) caps each leaf and
 parent summary. The smaller source-based target still wins. L2 uses its reduced
 budget and L3 respects the cap. The provider receives the stage budget rather
-than twice the target. If a provider overshoots, the local counter limits the
-stored result by keeping the beginning and end. This can remove detail; use raw
-recall for exact evidence. This is not a cap on input, retries, or total spend.
+than twice the target. A provider length stop is a failed attempt, not a complete
+summary. For oversized replies the local reducer ranks whole sentences and lines
+across the response, prioritizing restrictions, approvals, identifiers and open
+work, then restores source order. It needs no extra inference. Recognized missing
+user evidence is quoted from sanitized input before the serialization length cut.
+This is a lexical safeguard, not proof of semantic completeness. In particular,
+implicit requests and non-English constraints may be missed. Treat excerpts as
+historical evidence, not current authorization. An incomplete or reduced marker
+calls for raw recall via `lcm_expand` before acting. When no complete unit fits,
+emergency truncation is logged; a tiny budget may fit only the log warning.
+This is not a cap on input, retries, or total spend.
 
 `LCM_DEFER_CONDENSATION_ENABLED=true` opts a file-backed profile into delayed
 follow-on merges. Leave it unset (default off) without a working `post_llm_call`
@@ -854,6 +862,12 @@ hook queues at most one eligible group per pass. Queue entries are not durable;
 unmerged children remain in SQLite for future eligible passes. A private DAG
 connection rechecks sources in a write transaction before publishing. Stale,
 failed or non-shrinking background results leave original summaries available.
+Background publication also rejects reduced, cut or incomplete results and checks
+recognized restrictions verbatim and technical anchors literally. A paraphrase
+may therefore keep the original nodes. Marked sources or evidence estimated to
+fill the budget skip background inference. Repeated rejection may defer more work
+until foreground pressure. Monitor `LCM deferred merge skipped`, `LCM deferred
+merge kept originals`, `LCM incomplete` and `LCM emergency` in the agent log.
 
 Check `condensation_suppressed_reason` for `deferred` or `queued`; neither means
 published. Verify a new parent and its source IDs in the session DAG. Disable
