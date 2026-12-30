@@ -183,6 +183,9 @@ def _prepare_private_sqlite_file(path: Path) -> None:
     """Create or tighten one SQLite file and its existing sidecars safely."""
     if os.name != "posix":  # pragma: no cover - Windows compatibility fallback
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+        # Windows CRT text-mode O_RDWR strips a trailing Ctrl-Z on open.
+        # A valid SQLite page can end in 0x1a, including an FTS5 offset.
+        flags |= getattr(os, "O_BINARY", 0)
         fd = os.open(path, flags, 0o600)
         try:
             if hasattr(os, "fchmod"):

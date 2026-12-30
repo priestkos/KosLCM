@@ -1,13 +1,54 @@
 """Exercise real SQLite segment merges, not a simulated exception."""
+import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
-
 from unittest.mock import patch
 
-from hermes_lcm import db_bootstrap
+from hermes_lcm import db_bootstrap, sqlite_util
 from hermes_lcm.store import MessageStore, build_message_fts_spec
+
+
+class MessageFtsReopen(unittest.TestCase):
+    def test_windows_open_requests_binary_mode(self):
+        # Exercise the Windows flag selection on POSIX CI as well.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with patch.object(sqlite_util, "os") as win:
+            win.name = "nt"
+            win.O_RDWR, win.O_CREAT, win.O_CLOEXEC = os.O_RDWR, os.O_CREAT, 0
+            win.O_BINARY = 0x8000
+            sqlite_util._prepare_private_sqlite_file(Path(tmp.name) / "lcm.db")
+            win.open.assert_called_once()
+            self.assertTrue(win.open.call_args.args[1] & win.O_BINARY)
+
+    @unittest.skipUnless(os.name == "nt", "Windows CRT text-mode EOF handling")
+    def test_reopen_preserves_terminal_ctrl_z(self):
+        # Two separate commits put an FTS leaf at EOF on 4 KiB pages.
+        # The penultimate term makes the final offset delta exactly 0x1a.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "lcm.db"
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA page_size=4096")
+            db.execute("VACUUM")
+        terms = " ".join(f"b{i:05}" for i in range(260))
+        content = "a" * 21 + " " + terms + " " + "y" * 20 + " zz"
+        with closing(MessageStore(path)) as store:
+            for _ in range(2):
+                store.append("s", {"role": "user", "content": content})
+            self.assertEqual(store.connection.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+        before = path.read_bytes()
+        self.assertEqual(before[-1:], b"\x1a")
+        with closing(MessageStore(path)) as store:
+            db = store.connection
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(path.stat().st_size, len(before))
+            self.assertEqual(db.execute(
+                "SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'zz' ORDER BY rowid"
+            ).fetchall(), [(1,), (2,)])
 
 
 class MessageFtsRecovery(unittest.TestCase):
