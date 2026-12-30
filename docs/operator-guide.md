@@ -837,6 +837,31 @@ already-summarized tool-role rows to compact placeholders. It keeps the same
 recovery through `externalized_ref`. After GC, `lcm_grep` will not match the
 original giant tool blob text directly; search summaries or refs instead.
 
+## Interactive compression limits
+
+`LCM_SUMMARY_MAX_TOKENS` (default `4096`, positive integer) caps each leaf and
+parent summary. The smaller source-based target still wins. L2 uses its reduced
+budget and L3 respects the cap. The provider receives the stage budget rather
+than twice the target. If a provider overshoots, the local counter limits the
+stored result by keeping the beginning and end. This can remove detail; use raw
+recall for exact evidence. This is not a cap on input, retries, or total spend.
+
+`LCM_DEFER_CONDENSATION_ENABLED=true` opts a file-backed profile into delayed
+follow-on merges. Leave it unset (default off) without a working `post_llm_call`
+hook. Cache-friendly eligibility still applies. Leaf work, emergency recovery,
+critical pressure and explicit full sweeps stay synchronous. After ingest the
+hook queues at most one eligible group per pass. Queue entries are not durable;
+unmerged children remain in SQLite for future eligible passes. A private DAG
+connection rechecks sources in a write transaction before publishing. Stale,
+failed or non-shrinking background results leave original summaries available.
+
+Check `condensation_suppressed_reason` for `deferred` or `queued`; neither means
+published. Verify a new parent and its source IDs in the session DAG. Disable
+new deferrals by setting the flag false and reloading the profile. Drain pending
+work with `engine.drain_deferred_condensation(timeout=...)` before offline database
+maintenance; a false result means a job can still be running. Existing nodes are
+not undone by a configuration rollback.
+
 ## Slash Commands
 
 Slash commands are disabled by default. Enable them only in trusted operator

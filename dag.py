@@ -244,6 +244,24 @@ class SummaryDAG:
 
     # -- Write --------------------------------------------------------------
 
+    def publish_if_current(self, parent: SummaryNode, sources: List[SummaryNode]) -> bool:
+        """Serialize frontier validation and insertion, never model inference."""
+        with self._db_lock:
+            if self._conn.in_transaction:
+                raise RuntimeError("Cannot publish inside another transaction")
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                current = self.get_uncondensed_at_depth(
+                    parent.session_id, parent.depth - 1, limit=len(sources)
+                )
+                if not sources or current != sources or parent.source_ids != [n.node_id for n in current]:
+                    return False
+                self.add_node(parent)  # commits while still holding the write lock
+                return True
+            finally:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+
     def add_node(self, node: SummaryNode) -> int:
         """Insert a summary node and return its node_id."""
         with self._db_lock:

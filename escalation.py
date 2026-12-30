@@ -617,6 +617,7 @@ def summarize_with_escalation(
     Guarantees convergence: level 3 is deterministic and always produces
     output shorter than the source.
     """
+    token_budget = max(1, token_budget)
     # Level 1: detailed summary
     l1_prompt = _build_l1_prompt(
         text,
@@ -629,7 +630,7 @@ def summarize_with_escalation(
     )
     l1_result = _invoke_summary_llm_chain(
         l1_prompt,
-        token_budget * 2,
+        token_budget,
         model=model,
         fallback_models=fallback_models,
         timeout=timeout,
@@ -640,10 +641,10 @@ def summarize_with_escalation(
 
     if l1_result:
         logger.debug("L1 summarization succeeded (%d tokens)", count_tokens(l1_result))
-        return l1_result, 1
+        return _deterministic_truncate(l1_result, token_budget), 1
 
     # Level 2: aggressive bullets at reduced budget
-    l2_budget = int(token_budget * l2_budget_ratio)
+    l2_budget = max(1, min(token_budget, int(token_budget * l2_budget_ratio)))
     l2_prompt = _build_l2_prompt(
         text,
         l2_budget,
@@ -655,7 +656,7 @@ def summarize_with_escalation(
     )
     l2_result = _invoke_summary_llm_chain(
         l2_prompt,
-        l2_budget * 2,
+        l2_budget,
         model=model,
         fallback_models=fallback_models,
         timeout=timeout,
@@ -666,9 +667,9 @@ def summarize_with_escalation(
 
     if l2_result:
         logger.debug("L2 summarization succeeded (%d tokens)", count_tokens(l2_result))
-        return l2_result, 2
+        return _deterministic_truncate(l2_result, l2_budget), 2
 
     # Level 3: deterministic truncation — guaranteed convergence
-    l3_result = _deterministic_truncate(text, l3_truncate_tokens)
+    l3_result = _deterministic_truncate(text, min(l3_truncate_tokens, token_budget))
     logger.debug("L3 deterministic truncation (%d tokens)", count_tokens(l3_result))
     return l3_result, 3

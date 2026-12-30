@@ -664,6 +664,7 @@ class _RollupMaintenanceScheduler:
 
 
 _ROLLUP_MAINTENANCE_SCHEDULER = _RollupMaintenanceScheduler()
+_CONDENSATION_SCHEDULER = _RollupMaintenanceScheduler()
 
 _SESSION_END_BUSY_TIMEOUT_MS = max(
     50,
@@ -2071,7 +2072,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 if id(message) in self._current_compress_store_ids_by_message_id
             ))
             token_budget = max(2000, int(source_tokens * 0.20))
-            token_budget = min(token_budget, 12000)
+            token_budget = min(token_budget, max(1, self._config.summary_max_tokens))
 
             try:
                 timeout_seconds = self._config.summary_timeout_ms / 1000
@@ -6670,6 +6671,39 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return False, "cache_friendly_single_group"
         return False, "cache_friendly_low_debt"
 
+    def schedule_deferred_condensation(self, session_id: str) -> bool:
+        """After ingest, queue at most one eligible group for this session."""
+        if (not self._config.defer_condensation_enabled or not session_id
+                or self._session_id != session_id or self._bypasses_lcm_context_management()
+                or self._last_condensation_suppressed_reason != "deferred"
+                or str(self._dag.db_path) == ":memory:"):
+            return False
+        key = self._rollup_maintenance_key(session_id)
+        # Freeze the binding and policy, sharing only the thread-safe spend and
+        # circuit guards. The worker must not follow a foreground session rebind.
+        snapshot = copy.copy(self)
+        snapshot._session_id = session_id
+        snapshot._config = copy.deepcopy(self._config)
+
+        def maintain() -> None:
+            if not Path(key[0]).is_file():
+                return
+            snapshot._dag = SummaryDAG(key[0])
+            try:
+                snapshot._maybe_condense(leaf_compacted_this_turn=True, background=True)
+            except Exception:
+                logger.warning("LCM deferred condensation failed; retaining source nodes", exc_info=True)
+            finally:
+                snapshot._dag.close()
+
+        queued = _CONDENSATION_SCHEDULER.schedule(key, maintain, owner=self._rollup_maintenance_owner)
+        if queued:
+            self._last_condensation_suppressed_reason = "queued"
+        return queued
+
+    def drain_deferred_condensation(self, timeout: float | None = None) -> bool:
+        return _CONDENSATION_SCHEDULER.drain_owner(self._rollup_maintenance_owner, timeout=timeout)
+
     def _maybe_condense(
         self,
         focus_topic: Optional[str] = None,
@@ -6677,6 +6711,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         leaf_compacted_this_turn: bool = False,
         force_overflow: bool = False,
         critical_budget_pressure: bool = False,
+        background: bool = False,
     ) -> None:
         """Check if any depth level has enough nodes for condensation."""
         self._last_condensation_suppressed_reason = ""
@@ -6715,12 +6750,21 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 suppression_reason = reason or suppression_reason
                 continue
 
+            if (self._config.defer_condensation_enabled and leaf_compacted_this_turn
+                    and not background and not force_overflow and not critical_budget_pressure
+                    and str(self._dag.db_path) != ":memory:"):
+                self._last_condensation_suppressed_reason = "deferred"
+                return
+
             # Take the first fanin nodes and condense
             to_condense = uncondensed[:fanin]
             source_tokens, summary_tokens, level = self._condense_summary_nodes(
                 to_condense,
                 focus_topic=focus_topic,
+                background=background,
             )
+            if not summary_tokens:
+                break
             condensed_any = True
 
             logger.info(
@@ -6729,7 +6773,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 source_tokens, summary_tokens,
             )
 
-            if leaf_compacted_this_turn and self._config.cache_friendly_condensation_enabled:
+            if background or (leaf_compacted_this_turn and self._config.cache_friendly_condensation_enabled):
                 break
 
         if not condensed_any and leaf_compacted_this_turn and self._config.cache_friendly_condensation_enabled:
@@ -6741,6 +6785,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         *,
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
+        background: bool = False,
     ) -> tuple[int, int, int]:
         """Persist one same-depth condensation and return source/output tokens and level."""
         if not nodes:
@@ -6750,7 +6795,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             raise ValueError("condensation requires same-depth summary nodes")
         combined_text = "\n\n---\n\n".join(node.summary for node in nodes)
         source_tokens = sum(node.token_count for node in nodes)
-        token_budget = max(1000, int(source_tokens * 0.40))
+        token_budget = min(max(1000, int(source_tokens * 0.40)),
+                           max(1, self._config.summary_max_tokens))
         timeout_seconds = self._config.summary_timeout_ms / 1000
         if deadline is not None:
             remaining_seconds = deadline - time.monotonic()
@@ -6777,6 +6823,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 "source_depth": depth,
             },
         )
+        if background and (level == 3 or not summary_text.strip() or count_tokens(summary_text) >= source_tokens):
+            logger.info("LCM deferred merge kept originals: no useful model summary")
+            return source_tokens, 0, level
         earliest_at, latest_at = self._dag.get_source_time_window(
             [node.node_id for node in nodes]
         )
@@ -6794,7 +6843,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             latest_at=latest_at,
             expand_hint=self._extract_expand_hint(summary_text),
         )
-        self._dag.add_node(condensed_node)
+        if self._config.defer_condensation_enabled:
+            if not self._dag.publish_if_current(condensed_node, nodes):
+                logger.info("LCM skipped stale condensation result")
+                return source_tokens, 0, level
+        else:
+            self._dag.add_node(condensed_node)
         self._invalidate_rollups_for_published_node(condensed_node)
         return source_tokens, summary_tokens, level
 

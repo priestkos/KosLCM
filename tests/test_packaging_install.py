@@ -1582,6 +1582,34 @@ def test_post_llm_hook_ignores_stale_registered_clone_after_rebind(monkeypatch, 
         ctx.engine.shutdown()
 
 
+def test_post_llm_hook_publishes_deferred_merge(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(tmp_path / "hook.db"))
+    monkeypatch.setenv("LCM_DEFER_CONDENSATION_ENABLED", "true")
+    monkeypatch.setenv("LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED", "true")
+    monkeypatch.setenv("LCM_CONDENSATION_FANIN", "2")
+    module = _load_plugin_entrypoint_module("hermes_lcm_defer_hook")
+    hooks, engines = {}, []
+    ctx = types.SimpleNamespace(register_hook=hooks.__setitem__, register_context_engine=engines.append)
+    module.register(ctx)
+    engine = engines[0]
+    engine.on_session_start("hook-test", platform="test", context_length=200000)
+    implementation = sys.modules[type(engine).__module__]
+    monkeypatch.setattr(implementation, "summarize_with_escalation", lambda **kw: ("merged", 1))
+    for i in range(4):
+        engine._dag.add_node(implementation.SummaryNode(
+            session_id="hook-test", depth=0, summary="previous " * 40,
+            token_count=90, source_ids=[i + 1], created_at=i + 1,
+        ))
+    engine._maybe_condense(leaf_compacted_this_turn=True)
+    assert engine._last_condensation_suppressed_reason == "deferred"
+    hooks["post_llm_call"](session_id="hook-test", context_compressor=engine,
+                           conversation_history=[{"role": "user", "content": "check"}])
+    assert engine.drain_deferred_condensation(timeout=5)
+    assert engine._dag.count_at_depth("hook-test", 1) == 1
+    assert len(engine._dag.get_uncondensed_at_depth("hook-test", 0)) == 2
+
+
 def test_post_llm_hook_prefers_active_lcm_clone(monkeypatch, tmp_path):
     module = _load_plugin_entrypoint_module("hermes_lcm_post_hook_active_clone")
     manager = types.SimpleNamespace(_hooks={})
