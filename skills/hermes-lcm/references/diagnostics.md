@@ -4,13 +4,17 @@ Use read-only product tools before changing configuration or running an apply pa
 
 ## Fast path
 
-1. `hermes plugins`: confirm `hermes-lcm` is enabled and the selected context engine is `lcm`.
+1. `hermes plugins`: confirm `kos-lcm` is enabled, the legacy `hermes-lcm` plugin is disabled and the selected context engine is `lcm`.
 2. Send one normal message if the session has not been bound since restart.
 3. `lcm_status`: inspect runtime identity, database path, context pressure, summary/store counts, filters, and lifecycle state.
 4. `lcm_inspect`: inspect current-session lineage, frontiers, fresh tail, externalized-ref readability, and skip/no-op reasons without retrieving content.
 5. `lcm_doctor`: run database, FTS, lifecycle, configuration, and context-pressure diagnostics.
 
 If optional slash commands are enabled, `/lcm status` and `/lcm doctor` expose the corresponding operator views.
+
+## Slow turns
+
+Use the affected profile’s `logs/agent.log`. Match `context compression started`, the commit or timeout, and `Turn timing` by session ID. Separate time before `http_send` from time to `first_delta`. Compare `Auxiliary compression: using` with the expected route; `auto` need not stay on one model. In `lcm.db` read `summary_nodes` by session, creation time, depth, source IDs and output size. A leaf and subsequent merges can run serially. Untagged auxiliary lines may belong to another chat. A saved node does not prove the host committed the new prompt.
 
 ## Safe mutation order
 

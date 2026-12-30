@@ -1,10 +1,12 @@
 # Configuration and activation
 
-Hermes-LCM is a general Hermes plugin and a context engine. Both identities must be active:
+Enable the KosLCM plugin and select the `lcm` engine. Keep the legacy plugin disabled:
 
 ```yaml
 plugins:
   enabled:
+    - kos-lcm
+  disabled:
     - hermes-lcm
 
 context:
@@ -15,19 +17,7 @@ Restart Hermes after changing plugin or context-engine configuration. Verify wit
 
 ## Installation
 
-An existing checkout can install profile-aware plugin and skill links:
-
-```bash
-./scripts/install.sh
-HERMES_PROFILE=myprofile ./scripts/install.sh
-```
-
-The installer exposes both:
-
-- `plugins/hermes-lcm` for plugin loading;
-- `skills/hermes-lcm` for normal skill discovery.
-
-It refuses conflicting paths rather than overwriting an existing install.
+The plugin ID is `kos-lcm`. The bundled skill directory `skills/hermes-lcm` retains its compatibility name. Verify `plugin.yaml` and the runtime registration for `lcm`; do not infer plugin identity from the skill directory.
 
 ## High-impact controls
 
