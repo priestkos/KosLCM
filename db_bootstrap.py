@@ -3031,6 +3031,40 @@ def _fts_repair_ownership(conn: sqlite3.Connection):
         conn.execute(f"PRAGMA busy_timeout={previous_timeout_ms}")
 
 
+def recover_message_fts_after_corruption(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+    """Rebuild only the derived message index, never the source table or triggers."""
+    if conn.in_transaction or spec.table_name != "messages_fts":
+        return False
+    with _fts_repair_ownership(conn):
+        if external_content_fts_needs_repair(conn, spec):
+            return False
+        # Check under writer ownership. Another process may already have repaired it.
+        issues = [row[0] for row in conn.execute("PRAGMA integrity_check")]
+        if issues == ["ok"]:
+            # SQLite before 3.44 does not check virtual tables via PRAGMA.
+            result = check_external_content_fts_integrity(conn, spec)
+            if result["status"] == "pass":
+                return True
+            if result["status"] != "fail" or not _is_fts_corruption_error(result["detail"]):
+                return False
+        elif not issues or not all(
+            issue == "malformed inverted index for FTS5 table main.messages_fts"
+            or (issue.startswith("fts5: corruption found reading blob ")
+                and issue.endswith(' from table "messages_fts"'))
+            for issue in issues
+        ):
+            return False
+        db_file = _database_path_for_connection(conn)
+        if db_file and not _check_disk_space(db_file):
+            return False
+        conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+        conn.execute("INSERT INTO messages_fts(messages_fts, rank) VALUES('integrity-check', 1)")
+        _record_integrity_checked(conn, spec)
+        _clear_integrity_failed(conn, spec)
+    logger.warning("LCM rebuilt and verified messages_fts after ingest corruption")
+    return True
+
+
 def repair_external_content_fts(
     conn: sqlite3.Connection,
     spec: ExternalContentFtsSpec,

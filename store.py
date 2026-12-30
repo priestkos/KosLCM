@@ -28,6 +28,7 @@ from .db_bootstrap import (
     add_column_if_missing,
     configure_connection,
     ensure_external_content_fts,
+    recover_message_fts_after_corruption,
     refuse_schema_version_too_new,
     run_versioned_migrations,
 )
@@ -484,37 +485,9 @@ class MessageStore:
             hermes_home=self._hermes_home,
             session_id=session_id,
         )
-        tool_calls = msg.get("tool_calls")
-        tc_json = json.dumps(tool_calls) if tool_calls else None
-        observed_at = _normalize_observed_at(msg.get("timestamp"))
-        ingested_at = time.time()
-
-        with self._write_lock:
-            cur = self._conn.execute(
-                """INSERT INTO messages
-                   (session_id, source, conversation_id, role, content, tool_call_id, tool_calls,
-                    tool_name, timestamp, token_estimate, pinned, ingested_at,
-                    observed_at, observed_at_source)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    session_id,
-                    _normalize_source_value(source),
-                    _normalize_conversation_id_value(conversation_id),
-                    msg.get("role", "unknown"),
-                    _normalize_content_value(msg.get("content")),
-                    msg.get("tool_call_id"),
-                    tc_json,
-                    msg.get("tool_name"),
-                    ingested_at,
-                    token_estimate,
-                    0,
-                    ingested_at,
-                    observed_at,
-                    "host_message_timestamp" if observed_at is not None else None,
-                ),
-            )
-            self._conn.commit()
-            return cur.lastrowid
+        return self._append_protected_batch(
+            session_id, [msg], [token_estimate], source, conversation_id,
+        )[0]
 
     def append_batch(self, session_id: str,
                      messages: List[Dict[str, Any]],
@@ -552,8 +525,8 @@ class MessageStore:
         if token_estimates is None:
             token_estimates = [0] * len(messages)
 
-        ids = []
-        with self._write_lock, self._conn:
+        def write_batch() -> List[int]:
+            ids = []
             for msg, est in zip(messages, token_estimates):
                 tc = msg.get("tool_calls")
                 tc_json = json.dumps(tc) if tc else None
@@ -588,7 +561,23 @@ class MessageStore:
                     self._record_compacted_append(session_id, conversation_id, compacted_view, ids)
                 except (ValueError, TypeError):
                     logger.debug("LCM could not retain compacted append evidence", exc_info=True)
-        return ids
+            return ids
+
+        with self._write_lock:
+            nested = self._conn.in_transaction
+            try:
+                with self._conn:
+                    return write_batch()
+            except sqlite3.DatabaseError as exc:
+                # SQLite's connection context has rolled back the failed batch.
+                # Never replay a caller-owned transaction or retry a busy writer.
+                code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                if nested or code != sqlite3.SQLITE_CORRUPT:
+                    raise
+                if not recover_message_fts_after_corruption(self._conn, build_message_fts_spec()):
+                    raise
+            with self._conn:
+                return write_batch()
 
     def _compacted_tail_witness(
         self, session_id: str, conversation_id: str, view: list[dict],
