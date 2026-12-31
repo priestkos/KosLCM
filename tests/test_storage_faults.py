@@ -207,3 +207,53 @@ class StorageFaults(unittest.TestCase):
                 task.result(timeout=3)
                 with self.subTest(owner=type(owner).__name__):
                     self.assertTrue(pending)
+
+    def test_same_second_backups_restore_distinct_histories(self):
+        from contextlib import closing
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from hermes_lcm.dag import SummaryDAG, SummaryNode
+        from hermes_lcm.maintenance import backup_database, rotate_backup_database
+
+        dag = SummaryDAG(self.path)
+        self.addCleanup(dag.close)
+        join_background_integrity_scans()
+        home = self.path.parent / 'backups'
+        engine = SimpleNamespace(_store=self.store, _dag=dag, backup_dir=lambda: home,
+                                 rotate_backup_path=lambda: home / 'rolling.db')
+        row = self.store.append('s', {'role': 'user', 'content': 'original'})
+        dag.add_node(SummaryNode(session_id='s', summary='leaf', source_ids=[row]))
+        with patch('hermes_lcm.maintenance.datetime') as clock:
+            clock.now.return_value.strftime.return_value = '20261231_120000'
+            first = backup_database(engine)['backup_path']
+            self.store.append('s', {'role': 'user', 'content': 'later'})
+            second = backup_database(engine)['backup_path']
+        self.assertNotEqual(first, second)
+        self.assertTrue(rotate_backup_database(engine)['ok'])
+        for path, count in ((first, 1), (second, 2), (engine.rotate_backup_path(), 2)):
+            with closing(sqlite3.connect(path)) as restored:
+                self.assertEqual(restored.execute('PRAGMA integrity_check').fetchall(), [('ok',)])
+                self.assertEqual(restored.execute('SELECT count(*) FROM messages').fetchone(), (count,))
+                self.assertEqual(restored.execute('SELECT summary,source_ids FROM summary_nodes').fetchall(),
+                                 [('leaf', str([row]))])
+                self.assertEqual(restored.execute(
+                    "SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'original'").fetchall(), [(row,)])
+
+    def test_failed_snapshots_never_publish_or_delete_another_writers_temp(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from hermes_lcm.maintenance import backup_database, rotate_backup_database
+
+        home = self.path.parent / 'backups'
+        home.mkdir()
+        other = home / 'rolling.db.tmp'
+        other.write_bytes(b'other writer')
+        engine = SimpleNamespace(_store=self.store, _dag=SimpleNamespace(_conn=self.db),
+                                 backup_dir=lambda: home, rotate_backup_path=lambda: home / 'rolling.db')
+        with patch.object(self.store, 'backup', side_effect=sqlite3.OperationalError('full')):
+            for operation in (backup_database, rotate_backup_database):
+                self.assertFalse(operation(engine)['ok'])
+        self.assertEqual(list(home.iterdir()), [other])
+        self.assertEqual(other.read_bytes(), b'other writer')

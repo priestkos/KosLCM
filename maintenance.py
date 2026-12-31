@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import tempfile
+import uuid
 from typing import Any
 
 from .sqlite_util import (
@@ -81,6 +83,21 @@ def flush_engine_connections(engine) -> None:
         query_views.commit()
 
 
+def _publish_snapshot(store, path: Path) -> None:
+    # Stage on the destination volume, isolated from concurrent backup writers.
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        tmp = Path(staging) / "snapshot.db"
+        _prepare_private_sqlite_file(tmp)
+        dest = sqlite3.connect(str(tmp))
+        try:
+            store.backup(dest)
+        finally:
+            dest.close()
+        _restrict_existing_sqlite_artifacts(tmp)
+        tmp.replace(path)
+        _restrict_existing_sqlite_artifacts(path)
+
+
 def backup_database(engine) -> dict[str, Any]:
     db_path = Path(engine._store.db_path)
     if not db_path.exists():
@@ -92,19 +109,12 @@ def backup_database(engine) -> dict[str, Any]:
 
     backup_dir = engine.backup_dir()
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_path = backup_dir / f"{db_path.stem}-{timestamp}.sqlite3"
+    backup_path = backup_dir / f"{db_path.stem}-{timestamp}-{uuid.uuid4().hex}.sqlite3"
 
     try:
         _prepare_private_backup_directory(backup_dir)
         flush_engine_connections(engine)
-        _prepare_private_sqlite_file(backup_path)
-
-        dest = sqlite3.connect(str(backup_path))
-        try:
-            engine._store.backup(dest)
-        finally:
-            dest.close()
-        _restrict_existing_sqlite_artifacts(backup_path)
+        _publish_snapshot(engine._store, backup_path)
     except (OSError, sqlite3.Error) as exc:
         return {
             "ok": False,
@@ -138,32 +148,14 @@ def rotate_backup_database(engine) -> dict[str, Any]:
 
     backup_path = engine.rotate_backup_path()
     backup_dir = backup_path.parent
-    tmp_path = backup_path.with_name(backup_path.name + ".tmp")
 
     try:
         _prepare_private_backup_directory(backup_dir)
         _restrict_existing_sqlite_artifacts(backup_path)
         flush_engine_connections(engine)
 
-        if tmp_path.exists():
-            tmp_path.unlink()
-        _prepare_private_sqlite_file(tmp_path)
-        dest = sqlite3.connect(str(tmp_path))
-        try:
-            engine._store.backup(dest)
-        finally:
-            dest.close()
-        _restrict_existing_sqlite_artifacts(tmp_path)
-        # Atomic replace so the rolling slot is never half-written.
-        tmp_path.replace(backup_path)
-        _restrict_existing_sqlite_artifacts(backup_path)
+        _publish_snapshot(engine._store, backup_path)
     except (OSError, sqlite3.Error) as exc:
-        # Best-effort cleanup of the tmp file if something failed midway.
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
         return {
             "ok": False,
             "db_path": db_path,
