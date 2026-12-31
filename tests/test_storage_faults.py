@@ -311,3 +311,63 @@ class StorageFaults(unittest.TestCase):
         with patch('shutil.disk_usage', return_value=SimpleNamespace(free=10**12)):
             self.assertEqual(json.loads(lcm_status({}, engine=engine))['storage_warnings'], [])
         self.assertFalse(any('integrity_check' in sql.lower() for sql in trace))
+
+    def test_sqlite_full_releases_writer_and_preserves_original_error(self):
+        pages = self.db.execute('PRAGMA page_count').fetchone()[0]
+        self.assertEqual(self.db.execute(f'PRAGMA max_page_count={pages}').fetchone()[0], pages)
+        self.db.execute('BEGIN')
+        with self.assertRaises(sqlite3.Error) as caught:
+            self.store.write_metadata_json(['huge'], 'x' * 500000)
+        self.assertEqual(caught.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
+        self.assertFalse(self.db.in_transaction)
+        self.assertIsNone(self.store.read_metadata_json('huge'))
+        self.peer.execute('BEGIN IMMEDIATE')
+        self.peer.rollback()
+        self.db.execute('PRAGMA max_page_count=10000')
+        self.assertTrue(self.store.write_metadata_json(['retry'], '1'))
+
+    def test_interrupted_migration_reopens_and_retries(self):
+        from hermes_lcm import db_bootstrap as boot
+
+        row = self.store.append('s', {'role': 'user', 'content': 'preserved'})
+        with self.db:
+            boot.set_schema_version(self.db, 2)
+            self.db.execute('DELETE FROM lcm_migration_state')
+        self.db.execute("""CREATE TEMP TRIGGER stop BEFORE INSERT ON lcm_migration_state
+            WHEN NEW.step_name LIKE 'v4%' BEGIN SELECT RAISE(ABORT,'interrupted'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'interrupted'):
+            boot.run_versioned_migrations(self.db)
+        self.store.close()
+        resumed = MessageStore(self.path)
+        self.addCleanup(resumed.close)
+        join_background_integrity_scans()
+        self.assertEqual(boot.get_schema_version(resumed.connection), boot.SCHEMA_VERSION)
+        self.assertEqual(resumed.get(row)['content'], 'preserved')
+        self.assertEqual(self.peer.execute('PRAGMA integrity_check').fetchall(), [('ok',)])
+
+    def test_restart_replays_only_new_turn(self):
+        from hermes_lcm.config import LCMConfig
+        from hermes_lcm.engine import LCMEngine
+
+        config = LCMConfig(database_path=str(self.path))
+        messages = []
+        for n in range(2):
+            engine = LCMEngine(config=config, hermes_home=str(self.path.parent))
+            try:
+                engine.on_session_start('s', platform='cli', conversation_id='c', context_length=200000)
+                messages.extend([{'role': 'user', 'content': 'repeated question'},
+                                 {'role': 'assistant', 'content': f'reply {n}'}])
+                engine._ingest_messages(messages)
+                rows = self.store.get_session_messages('s')
+                self.assertEqual([r['content'] for r in rows], [m['content'] for m in messages])
+            finally:
+                engine.shutdown()
+
+    def test_fts_scope_preserves_sqlite_automatic_rollback(self):
+        from hermes_lcm.db_bootstrap import _fts_repair_ownership
+
+        self.db.execute('BEGIN')
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'UNIQUE'):
+            with _fts_repair_ownership(self.db):
+                self.db.execute("INSERT OR ROLLBACK INTO metadata VALUES('schema_version', '0')")
+        self.assertFalse(self.db.in_transaction)

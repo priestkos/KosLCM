@@ -3000,6 +3000,9 @@ def _fts_repair_ownership(conn: sqlite3.Connection):
         try:
             yield False
         except BaseException:
+            # SQLITE_FULL and ROLLBACK conflicts can destroy all savepoints.
+            if not conn.in_transaction:
+                raise
             try:
                 conn.execute(f"ROLLBACK TO {savepoint}")
             finally:

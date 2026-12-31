@@ -239,6 +239,9 @@ def _sqlite_savepoint(conn: sqlite3.Connection) -> Iterator[None]:
     try:
         yield
     except BaseException:
+        # SQLITE_FULL and ROLLBACK conflicts can destroy all savepoints.
+        if not conn.in_transaction:
+            raise
         try:
             conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
         finally:
