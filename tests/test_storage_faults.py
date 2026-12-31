@@ -115,3 +115,38 @@ class StorageFaults(unittest.TestCase):
         self.assertTrue(result)
         self.assertLess(len(result), len(messages))
         self.assertEqual(engine._last_compacted_store_id, max(nodes[0].source_ids))
+
+    def test_failed_leaf_and_carryover_release_writer(self):
+        from hermes_lcm.dag import SummaryDAG, SummaryNode
+
+        dag = SummaryDAG(self.path)
+        self.addCleanup(dag.close)
+        join_background_integrity_scans()
+        row = self.store.append('s', {'role': 'user', 'content': 'source'})
+        leaf = SummaryNode(session_id='s', summary='leaf', source_ids=[row])
+        for operation in ('INSERT', 'UPDATE'):
+            with self.subTest(operation=operation):
+                dag._conn.execute(f"""CREATE TEMP TRIGGER reject_{operation} BEFORE {operation}
+                    ON summary_nodes BEGIN SELECT RAISE(ABORT,'publication fault'); END""")
+                with self.assertRaisesRegex(sqlite3.IntegrityError, 'publication fault'):
+                    if operation == 'INSERT':
+                        dag.add_node(leaf)
+                    else:
+                        dag.reassign_session_nodes('s', 'new')
+                dag._conn.execute(f'DROP TRIGGER reject_{operation}')
+                self.assertFalse(dag._conn.in_transaction)
+                self.peer.execute('BEGIN IMMEDIATE')
+                self.peer.rollback()
+            if operation == 'INSERT':
+                self.assertFalse(dag.get_session_nodes('s'))
+                dag.add_node(leaf)
+        self.assertEqual(dag.get_session_nodes('s')[0].source_ids, [row])
+
+    def test_telemetry_does_not_abort_caller(self):
+        self.db.execute("INSERT INTO metadata(key,value) VALUES('caller','1')")
+        with self.assertRaises(sqlite3.OperationalError):
+            self.store.increment_compaction_telemetry('c', 1, {})
+        self.assertTrue(self.db.in_transaction)
+        self.assertEqual(self.store.read_metadata_json('caller'), 1)
+        self.db.rollback()
+        self.assertEqual(self.store.increment_compaction_telemetry('c', 1, {})['total_compactions'], 1)

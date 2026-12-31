@@ -1340,6 +1340,8 @@ class MessageStore:
 
         key = self._compaction_telemetry_key(conversation_id)
         with self._write_lock:
+            if conn.in_transaction:
+                raise sqlite3.OperationalError("cannot start a transaction within a transaction")
             try:
                 # Separate MessageStore instances have separate Python locks.
                 # Acquire SQLite's write reservation before reading so this
