@@ -150,3 +150,60 @@ class StorageFaults(unittest.TestCase):
         self.assertEqual(self.store.read_metadata_json('caller'), 1)
         self.db.rollback()
         self.assertEqual(self.store.increment_compaction_telemetry('c', 1, {})['total_compactions'], 1)
+
+    def test_backup_cannot_commit_a_failed_rewrite(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        row = self.store.append('s', {'role': 'tool', 'content': 'original'})
+        started = Event()
+
+        def flush():
+            started.set()
+            self.store.commit()
+
+        with ThreadPoolExecutor(1) as pool:
+            def interrupt(conn, sid):
+                task = pool.submit(flush)
+                self.assertTrue(started.wait(3))
+                from concurrent.futures import wait
+                wait([task], timeout=0.1)
+                raise RuntimeError('interrupt')
+
+            with self.assertRaisesRegex(RuntimeError, 'interrupt'):
+                self.store.gc_externalized_tool_result(row, 'partial', before_commit=interrupt)
+        self.assertEqual(self.peer.execute('SELECT content FROM messages').fetchall(), [('original',)])
+
+    def test_flush_waits_for_summary_and_lifecycle_writers(self):
+        from concurrent.futures import ThreadPoolExecutor, wait
+        from threading import Event
+        from types import SimpleNamespace
+
+        from hermes_lcm.dag import SummaryDAG
+        from hermes_lcm.lifecycle_state import LifecycleStateStore
+        from hermes_lcm.maintenance import flush_engine_connections
+
+        dag = SummaryDAG(self.path)
+        self.addCleanup(dag.close)
+        life = LifecycleStateStore(self.path)
+        self.addCleanup(life.close)
+        engine = SimpleNamespace(_dag=dag, _store=self.store, _lifecycle=life)
+        join_background_integrity_scans()
+        with ThreadPoolExecutor(1) as pool:
+            for owner, lock in ((dag, dag._db_lock), (life, life._lock)):
+                started = Event()
+
+                def flush():
+                    started.set()
+                    flush_engine_connections(engine)
+
+                with lock:
+                    owner._conn.execute('BEGIN IMMEDIATE')
+                    task = pool.submit(flush)
+                    self.assertTrue(started.wait(3))
+                    wait([task], timeout=0.1)
+                    pending = owner._conn.in_transaction
+                    owner._conn.rollback()
+                task.result(timeout=3)
+                with self.subTest(owner=type(owner).__name__):
+                    self.assertTrue(pending)

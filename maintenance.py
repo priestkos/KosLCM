@@ -9,6 +9,7 @@ formatting, and the store/dag/lifecycle connection handling lives in one place.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime
 import os
 from pathlib import Path
@@ -61,10 +62,14 @@ def flush_engine_connections(engine) -> None:
     contract stays in one place.
     """
     engine._store.commit()
-    engine._dag._conn.commit()
+    # Take one owner lock at a time. A flush must never publish another
+    # thread's partially completed transaction.
+    with getattr(engine._dag, "_db_lock", nullcontext()):
+        engine._dag._conn.commit()
     lifecycle_conn = getattr(getattr(engine, "_lifecycle", None), "_conn", None)
     if lifecycle_conn is not None:
-        lifecycle_conn.commit()
+        with getattr(engine._lifecycle, "_lock", nullcontext()):
+            lifecycle_conn.commit()
     assertion_store = getattr(engine, "_assertions", None)
     if assertion_store is not None:
         # AssertionStore owns a multi-statement publication transaction. Its
