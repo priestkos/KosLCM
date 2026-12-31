@@ -982,6 +982,23 @@ def is_externalized_placeholder(text: str) -> bool:
     return bool(_EXTERNALIZED_REF_RE.fullmatch(stripped))
 
 
+def _read_complete_payload(path: Path) -> Dict[str, Any] | None:
+    """A partial sidecar is neither a recall result nor a safe GC witness."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
+            return None
+        content = payload["content"]
+        if payload.get("content_chars", len(content)) != len(content):
+            return None
+        size = len(content.encode("utf-8"))
+        if payload.get("content_bytes", size) != size:
+            return None
+        return payload
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
 def load_externalized_payload(ref: str, *, config, hermes_home: str = "") -> Dict[str, Any] | None:
     if not ref or Path(ref).name != ref:
         return None
@@ -991,9 +1008,8 @@ def load_externalized_payload(ref: str, *, config, hermes_home: str = "") -> Dic
     path = storage_dir / ref
     if not path.exists() or not path.is_file():
         return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    payload = _read_complete_payload(path)
+    if payload is None:
         return None
     summary = _externalized_summary(path, payload)
     summary["content"] = payload.get("content", "")
@@ -1933,9 +1949,8 @@ def find_externalized_payload_for_message(
     candidates = sorted(storage_dir.glob(f"*_{digest_prefix}_*.json"))
     fallback_match = None
     for path in candidates:
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        payload = _read_complete_payload(path)
+        if payload is None:
             continue
         if kind is not None and payload.get("kind", "tool_result") != kind:
             continue
@@ -1989,9 +2004,8 @@ def find_externalized_tool_result_content_for_call(
     if not storage_dir.exists() or not storage_dir.is_dir():
         return None
     for path in sorted(storage_dir.glob("*.json")):
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        payload = _read_complete_payload(path)
+        if payload is None:
             continue
         if payload.get("kind", "tool_result") != "tool_result":
             continue

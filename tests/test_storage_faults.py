@@ -257,3 +257,25 @@ class StorageFaults(unittest.TestCase):
                 self.assertFalse(operation(engine)['ok'])
         self.assertEqual(list(home.iterdir()), [other])
         self.assertEqual(other.read_bytes(), b'other writer')
+
+    def test_damaged_payloads_do_not_block_reexternalization(self):
+        from hermes_lcm.config import LCMConfig
+        from hermes_lcm.externalize import load_externalized_payload, maybe_externalize_payload
+
+        options = dict(config=LCMConfig(large_output_externalization_enabled=True),
+                       hermes_home=str(self.path.parent))
+        content = 'original π'
+        item = maybe_externalize_payload(content, force=True, **options)
+        path = item['path']
+        valid = path.read_bytes()
+        path.unlink()
+        self.assertIsNone(load_externalized_payload(path.name, **options))
+        for damaged in (valid[:-1], bytes([255]), b'[]', b'{}', b'{"content":42}',
+                        b'{"content":"short","content_chars":100}'):
+            with self.subTest(damaged=damaged):
+                path.write_bytes(damaged)
+                self.assertIsNone(load_externalized_payload(path.name, **options))
+                replacement = maybe_externalize_payload(content, force=True, **options)['path']
+                self.assertNotEqual(path, replacement)
+                self.assertEqual(load_externalized_payload(replacement.name, **options)['content'], content)
+                replacement.unlink()
