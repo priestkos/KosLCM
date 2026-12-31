@@ -53,3 +53,12 @@ class StorageFaults(unittest.TestCase):
         self.assertEqual(self.peer.execute('SELECT session_id, content, pinned FROM messages').fetchall(),
                          [('s', 'before', 0)])
         self.assertIsNone(self.store.read_metadata_json('inner'))
+
+    def test_batch_requires_one_estimate_per_row(self):
+        messages = [{'role': 'user', 'content': x} for x in ('first', 'last')]
+        for estimates in ([], [1], [1, 2, 3]):
+            with self.assertRaises(ValueError):
+                self.store.append_batch('s', messages, estimates)
+        self.assertEqual(self.peer.execute('SELECT count(*) FROM messages').fetchone(), (0,))
+        self.assertEqual(len(self.store.append_batch('s', messages, [1, 2])), 2)
+        self.assertEqual(len(self.store.append_batch('s', messages)), 2)

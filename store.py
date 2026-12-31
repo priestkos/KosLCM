@@ -529,6 +529,8 @@ class MessageStore:
         """
         if token_estimates is None:
             token_estimates = [0] * len(messages)
+        elif len(token_estimates) != len(messages):
+            raise ValueError("expected one token estimate per message")
 
         def write_batch() -> List[int]:
             ids = []
