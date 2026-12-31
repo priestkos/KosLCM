@@ -39,10 +39,14 @@ jobs:
         run: ruff check .
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: windows-latest
+            python-version: "3.14"
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -56,6 +60,7 @@ jobs:
         run: pip install pytest numpy PyYAML
 
       - name: Stub hermes-agent ABC
+        shell: bash
         run: |
           mkdir -p agent
           cat > agent/__init__.py <<'STUB'
@@ -90,12 +95,18 @@ jobs:
                   return {}
           STUB
 
+      - name: Native Windows storage and recovery
+        if: runner.os == 'Windows'
+        run: python -m pytest tests/test_storage_faults.py tests/test_message_fts_recovery.py -v
+
       - name: Run pytest under low file descriptor limit
+        if: runner.os == 'Linux'
         run: |
           ulimit -n 1024
           python -m pytest tests/ -q
 
       - name: Run static validation
+        if: runner.os == 'Linux'
         run: |
           python scripts/validate_dependency_contract.py
           python -m compileall -q .
