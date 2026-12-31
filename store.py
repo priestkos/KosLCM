@@ -20,6 +20,7 @@ import stat
 import threading
 import time
 from datetime import datetime, timezone
+from time import monotonic as _storage_clock
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -593,7 +594,7 @@ class MessageStore:
 
         with self._write_lock:
             nested = self._conn.in_transaction
-            now = time.monotonic()
+            now = _storage_clock()
             if not nested and now >= self._next_storage_check:
                 self._next_storage_check = now + 300
                 warnings = self.storage_warnings()
