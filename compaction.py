@@ -899,7 +899,12 @@ class CompactionMixin:
                         and expected_sources == source_store_ids):
                     save_published[node.node_id] = node
             self._invalidate_rollups_for_published_node(node)
-            self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)
+            try:
+                self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)
+            except Exception:
+                # The leaf is already published. Optional cleanup must not strand
+                # its frontier or cause the same leaf to be published twice.
+                logger.warning("LCM transcript cleanup failed after leaf publication", exc_info=True)
             self._last_compacted_store_id = max([self._last_compacted_store_id, *consumed_store_ids])
             self._persist_frontier_marker()
 

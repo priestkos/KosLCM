@@ -62,3 +62,56 @@ class StorageFaults(unittest.TestCase):
         self.assertEqual(self.peer.execute('SELECT count(*) FROM messages').fetchone(), (0,))
         self.assertEqual(len(self.store.append_batch('s', messages, [1, 2])), 2)
         self.assertEqual(len(self.store.append_batch('s', messages)), 2)
+
+    def test_archive_failure_rolls_back_rewrite_and_releases_writer(self):
+        from types import SimpleNamespace
+
+        from hermes_lcm.engine import LCMEngine
+
+        engine = SimpleNamespace(_config=SimpleNamespace(embeddings_enabled=True))
+        row = self.store.append('s', {'role': 'tool', 'content': 'original'})
+        self.db.executescript("""
+            CREATE TABLE lcm_chunk_meta(store_id INTEGER, archived INTEGER);
+            CREATE TABLE lcm_embedding_profile(data_version INTEGER);
+            CREATE TEMP TRIGGER reject BEFORE UPDATE ON lcm_chunk_meta
+                BEGIN SELECT RAISE(ABORT,'archive fault'); END;
+        """)
+        self.db.execute('INSERT INTO lcm_chunk_meta VALUES(?, 0)', (row,))
+        self.db.commit()
+
+        def archive(conn, sid):
+            LCMEngine._archive_chunks_for_messages(engine, [sid], connection=conn)
+
+        query = 'SELECT content, archived FROM messages JOIN lcm_chunk_meta USING(store_id)'
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'archive fault'):
+            self.store.gc_externalized_tool_result(row, 'changed', before_commit=archive)
+        self.peer.execute('BEGIN IMMEDIATE')
+        self.peer.rollback()
+        self.assertEqual(self.peer.execute(query).fetchall(), [('original', 0)])
+        self.db.execute('DROP TRIGGER reject')
+        self.assertTrue(self.store.gc_externalized_tool_result(row, 'changed', before_commit=archive))
+        self.assertEqual(self.peer.execute(query).fetchall(), [('changed', 1)])
+
+    def test_cleanup_fault_after_publication_preserves_frontier(self):
+        from unittest.mock import patch
+
+        from hermes_lcm.config import LCMConfig
+        from hermes_lcm.engine import LCMEngine
+
+        config = LCMConfig(database_path=str(self.path), fresh_tail_count=4, leaf_chunk_tokens=100)
+        engine = LCMEngine(config=config, hermes_home=str(self.path.parent))
+        self.addCleanup(engine.shutdown)
+        engine._session_id = 's'
+        messages = [{'role': ('user', 'assistant')[i % 2], 'content': str(i) + ' word' * 100}
+                    for i in range(20)]
+        with patch('hermes_lcm.engine.summarize_with_escalation', return_value=('Summary of the session.', 1)), \
+                patch.object(engine, '_maybe_gc_compacted_tool_results', side_effect=sqlite3.IntegrityError('fault')) as gc:
+            with self.assertLogs(level='WARNING') as logs:
+                result = engine.compress(messages)
+            self.assertIn('cleanup failed after leaf publication', str(logs.output))
+        self.assertTrue(gc.called)
+        nodes = engine._dag.get_session_nodes('s')
+        self.assertTrue(nodes)
+        self.assertTrue(result)
+        self.assertLess(len(result), len(messages))
+        self.assertEqual(engine._last_compacted_store_id, max(nodes[0].source_ids))

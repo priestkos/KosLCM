@@ -4295,8 +4295,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         Mirrors ``_purge_embeddings_for_nodes`` but for the chunk corpus: when a
         message is deleted or its content is GC-rewritten, its chunks no longer
         map to live content, so they are archived (dropped from ranking, rows
-        retained). No-op unless embeddings are enabled; any failure is swallowed
-        so a chunk-archive problem never breaks purge/GC.
+        retained). Standalone purge is best effort. In a rewrite transaction
+        the caller must roll back both the content and chunk changes together.
         """
         if not store_ids:
             return
@@ -4316,7 +4316,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 store.archive_chunks_for_messages(store_ids)
             finally:
                 store.close()
-        except Exception:  # pragma: no cover - defensive; archive is best-effort
+        except Exception:
+            if connection is not None:
+                raise
             logger.debug(
                 "LCM chunk archive for purged messages failed", exc_info=True
             )
