@@ -58,6 +58,7 @@ from .message_content import codex_items_match_reply
 from .sqlite_util import (
     _prepare_private_sqlite_file,
     _restrict_existing_sqlite_artifacts,
+    _sqlite_savepoint,
     _temporary_sqlite_busy_timeout,
 )
 from .tokens import count_message_tokens
@@ -509,6 +510,10 @@ class MessageStore:
             conversation_id=conversation_id,
         )
 
+    def _write_scope(self):
+        """Under the write lock, commit only transactions started here."""
+        return _sqlite_savepoint(self._conn) if self._conn.in_transaction else self._conn
+
     def _append_protected_batch(self, session_id: str,
                                 messages: List[Dict[str, Any]],
                                 token_estimates: List[int] | None = None,
@@ -566,17 +571,17 @@ class MessageStore:
         with self._write_lock:
             nested = self._conn.in_transaction
             try:
-                with self._conn:
+                with self._write_scope():
                     return write_batch()
             except sqlite3.DatabaseError as exc:
-                # SQLite's connection context has rolled back the failed batch.
+                # The write scope has rolled back the failed batch.
                 # Never replay a caller-owned transaction or retry a busy writer.
                 code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
                 if nested or code != sqlite3.SQLITE_CORRUPT:
                     raise
                 if not recover_message_fts_after_corruption(self._conn, build_message_fts_spec()):
                     raise
-            with self._conn:
+            with self._write_scope():
                 return write_batch()
 
     def _compacted_tail_witness(
@@ -710,22 +715,20 @@ class MessageStore:
         """Move all persisted messages from one session_id to another."""
         if not old_session_id or not new_session_id or old_session_id == new_session_id:
             return 0
-        with self._write_lock:
+        with self._write_lock, self._write_scope():
             cur = self._conn.execute(
                 "UPDATE messages SET session_id = ? WHERE session_id = ?",
                 (new_session_id, old_session_id),
             )
-            self._conn.commit()
             return cur.rowcount if cur.rowcount is not None else 0
 
     def delete_session_messages(self, session_id: str) -> int:
         """Delete all messages for a session. Returns count deleted."""
-        with self._write_lock:
+        with self._write_lock, self._write_scope():
             cur = self._conn.execute(
                 "DELETE FROM messages WHERE session_id = ?",
                 (session_id,),
             )
-            self._conn.commit()
             deleted = cur.rowcount if cur.rowcount is not None else 0
             return deleted
 
@@ -745,7 +748,7 @@ class MessageStore:
         later batch archive would slice the new (short) content at the old chunk
         offsets, returning a garbled fragment (F2).
         """
-        with self._write_lock:
+        with self._write_lock, self._write_scope():
             row = self._conn.execute(
                 "SELECT role, pinned, content, tool_call_id FROM messages WHERE store_id = ?",
                 (store_id,),
@@ -768,24 +771,21 @@ class MessageStore:
             )
             if before_commit is not None:
                 before_commit(self._conn, store_id)
-            self._conn.commit()
             return True
 
     def pin(self, store_id: int) -> None:
 
         """Mark a message as pinned (protected from pruning)."""
-        with self._write_lock:
+        with self._write_lock, self._write_scope():
             self._conn.execute(
                 "UPDATE messages SET pinned = 1 WHERE store_id = ?", (store_id,)
             )
-            self._conn.commit()
 
     def unpin(self, store_id: int) -> None:
-        with self._write_lock:
+        with self._write_lock, self._write_scope():
             self._conn.execute(
                 "UPDATE messages SET pinned = 0 WHERE store_id = ?", (store_id,)
             )
-            self._conn.commit()
 
     # -- Read operations ----------------------------------------------------
 
@@ -1281,7 +1281,7 @@ class MessageStore:
         if conn is None:
             return False
         wrote = False
-        with self._write_lock:
+        with self._write_lock, self._write_scope():
             for key in keys:
                 if skip_unchanged:
                     existing = conn.execute(
@@ -1298,8 +1298,6 @@ class MessageStore:
                     (key, serialized),
                 )
                 wrote = True
-            if wrote:
-                conn.commit()
         return wrote
 
     # -- Compaction telemetry ------------------------------------------------
