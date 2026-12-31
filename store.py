@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import sqlite3
 import stat
 import threading
@@ -371,6 +372,7 @@ class MessageStore:
         # aliasing could intersect SQLite's flush of a write. It does not
         # change semantics for single-threaded callers and adds only a single
         # uncontended ``RLock.acquire``/``release`` pair per operation.
+        self._next_storage_check = 0.0
         self._write_lock = threading.RLock()
         self._init_db()
 
@@ -510,6 +512,25 @@ class MessageStore:
             conversation_id=conversation_id,
         )
 
+    def storage_warnings(self) -> list[str]:
+        """Cheap indicators only; the existing background scanner owns FTS checks."""
+        warnings = []
+        if not self._is_memory_database:
+            try:
+                if shutil.disk_usage(self.db_path.parent).free < 1024 ** 3:
+                    warnings.append("low_disk")
+            except OSError:
+                warnings.append("disk_space_unknown")
+        try:
+            rows = self._conn.execute(
+                "SELECT key FROM metadata WHERE key IN "
+                "('fts_integrity_failed:messages_fts','fts_integrity_failed:nodes_fts')"
+            )
+            warnings.extend(key.split(":", 1)[1] for (key,) in rows)
+        except sqlite3.Error:
+            warnings.append("index_status_unknown")
+        return warnings
+
     def _write_scope(self):
         """Under the write lock, commit only transactions started here."""
         return _sqlite_savepoint(self._conn) if self._conn.in_transaction else self._conn
@@ -572,6 +593,12 @@ class MessageStore:
 
         with self._write_lock:
             nested = self._conn.in_transaction
+            now = time.monotonic()
+            if not nested and now >= self._next_storage_check:
+                self._next_storage_check = now + 300
+                warnings = self.storage_warnings()
+                if warnings:
+                    logger.warning("LCM storage warning: %s. Check free space and run /lcm doctor.", warnings)
             try:
                 with self._write_scope():
                     return write_batch()

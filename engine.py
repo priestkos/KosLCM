@@ -4557,6 +4557,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             "last_compression_noop_reason": self._last_compression_noop_reason,
             "periodic_backup": backup_status(self),
             "threshold_full_sweep": dict(self._last_threshold_full_sweep),
+            "storage_warnings": self._store.storage_warnings(),
             "ingest_failure_count": self._ingest_failure_count,
             "consecutive_ingest_failures": self._consecutive_ingest_failures,
             "last_ingest_error": self._last_ingest_error,

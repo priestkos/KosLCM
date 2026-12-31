@@ -279,3 +279,35 @@ class StorageFaults(unittest.TestCase):
                 self.assertNotEqual(path, replacement)
                 self.assertEqual(load_externalized_payload(replacement.name, **options)['content'], content)
                 replacement.unlink()
+
+    def test_low_space_and_failed_index_visible_without_rescanning(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from hermes_lcm.config import LCMConfig
+        from hermes_lcm.engine import LCMEngine
+        from hermes_lcm.tools import lcm_status
+
+        engine = LCMEngine(config=LCMConfig(database_path=str(self.path)), hermes_home=str(self.path.parent))
+        self.addCleanup(engine.shutdown)
+        engine._session_id = 's'
+        join_background_integrity_scans()
+        trace = []
+        engine._store.connection.set_trace_callback(trace.append)
+        key = 'fts_integrity_failed:messages_fts'
+        self.store.write_metadata_json([key], '{"at":123}')
+        with patch('shutil.disk_usage', return_value=SimpleNamespace(free=10)) as space:
+            with self.assertLogs(level='WARNING') as logs:
+                engine._store.append('s', {'role': 'user', 'content': 'before failure'})
+                engine._store.append('s', {'role': 'user', 'content': 'still saved'})
+            self.assertEqual(space.call_count, 1)
+            self.assertIn('low_disk', str(logs.output))
+            status = json.loads(lcm_status({}, engine=engine))
+            self.assertIn('low_disk', status['storage_warnings'])
+            self.assertIn('messages_fts', status['storage_warnings'])
+        with self.db:
+            self.db.execute('DELETE FROM metadata WHERE key=?', (key,))
+        with patch('shutil.disk_usage', return_value=SimpleNamespace(free=10**12)):
+            self.assertEqual(json.loads(lcm_status({}, engine=engine))['storage_warnings'], [])
+        self.assertFalse(any('integrity_check' in sql.lower() for sql in trace))
